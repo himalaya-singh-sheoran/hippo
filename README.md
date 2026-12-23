@@ -81,8 +81,9 @@ Hippo needs an OpenAI-compatible chat endpoint. The simplest option is
 ```powershell
 # Example: start llama-server with a Qwen model
 llama-server.exe --model models\qwen35-4b\Qwen3.5-4B-UD-Q4_K_XL.gguf `
-  --ctx-size 8192 --n-predict 512 --n-gpu-layers 99 `
-  --alias local-qwen35-4b --host 127.0.0.1 --port 8080 --parallel 1
+  --ctx-size 8192 --n-predict 512 --no-mmproj --n-gpu-layers 99 `
+  --alias local-qwen35-4b --host 127.0.0.1 --port 8080 --parallel 1 `
+  --reasoning off
 ```
 
 Or use Ollama, vLLM, or a cloud API. See [Configuration](#configuration) below.

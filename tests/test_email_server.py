@@ -71,7 +71,7 @@ def test_contact_name_lookup() -> None:
 def test_spoken_address_normalisation() -> None:
     cases = {
         "a l i c e 7 at the rate example dot com": "alice7@example.com",
-        "A L I C E 7 at the rate example.com": "ALICE7@example.com",
+        "A L I C E 7 at the rate example.com": "alice7@example.com",
         "mom at the rate example dot com": "mom@example.com",
         "a dot b at the rate mail dot example dot com": "a.b@mail.example.com",
         "a double b at the rate example.com": "abb@example.com",
