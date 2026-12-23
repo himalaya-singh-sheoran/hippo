@@ -1,0 +1,51 @@
+# Runtime state — never commit
+data/
+logs/
+models/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+
+# uv
+uv.lock
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Scratch
+.tmp/
+
+# Vendor pycache
+vendor/**/__pycache__/
+
+<tool_call>
+Now write the README. This is the most important file for an open-source project. Let me write a comprehensive one.
+</think>
+
+<tool_call>
+
+Now the README:
+</think>
+
+<tool_call>
+Now write the README — the most important file for the public repo:
+</think>
+
+<tool_call>
+
+Now write the README — the most important file for the public repo:
+</think>

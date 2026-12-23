@@ -1,0 +1,304 @@
+schema_version: 1
+
+# ── LLM (bring your own) ──────────────────────────────────────────────────
+# Hippo talks to any OpenAI-compatible chat endpoint. Point it at a local
+# llama.cpp server, vLLM, Ollama, or a cloud provider (OpenAI, Groq,
+# Together, etc.). Set base_url, model_name, and optionally api_key in the
+# blocks.llm section below.
+#
+# The optional tier2 block lets you route slow batch work (job scoring) to
+# a second, larger model. Leave it disabled if you only run one model.
+models:
+  tier2_cpu:
+    enabled: false
+    base_url: http://127.0.0.1:8081/v1
+    model_path: ""
+    alias: local-tier2
+    port: 8081
+    threads: 8
+    ctx_size: 8192
+    auto_start: false
+    server_path: ""
+    idle_timeout_s: 300
+  routing:
+    job_scoring: tier2
+    job_draft: tier2
+    default: tier1
+
+runtime:
+  log_transcripts: true
+  torch_num_threads: 4
+  server:
+    # The voice server must stay on 8770. Without this block the voice
+    # server may fall back to another port, fail to bind, and the desktop
+    # GUI sits on "Reconnecting..." forever.
+    host: 127.0.0.1
+    port: 8770
+  client:
+    echo_cancellation: true
+    # Milliseconds of audio buffered before playback starts. Higher values
+    # absorb scheduling jitter; lower values reduce first-audio latency.
+    # 128 ms is a good default for CPU TTS. Lower toward 0 only if TTS
+    # runs on GPU.
+    playback_buffer_ms: 128
+    # Let the server cancel the current answer as soon as it hears speech.
+    interrupt_response: true
+    cue_enabled: true
+    cue_model_dir: models/cue-v5
+    # Device for the Cue barge-in gate: "cpu" or "cuda". CUDA is faster
+    # but requires a compatible GPU and the cuda build of the gate model.
+    cue_device: cpu
+    cue_stop_p: 0.93
+    cue_hold: 2
+    cue_cooldown_ms: 1500
+    cue_pause_auto_resume_ms: 3000
+    cue_false_stop_ms: 2000
+    cue_pause_fade_ms: 30
+    cue_pause_stt_url: http://127.0.0.1:8090/v1/audio/transcriptions
+    cue_pause_stt_model: parakeet-tdt-0.6b-v3-int8
+    # Load the orchestrator tool registry and its stdio MCP servers into the
+    # voice client. See orchestrator/voice_tools.py.
+    tool_module: orchestrator.voice_tools
+
+blocks:
+  vad:
+    kind: vad
+    backend: silero
+    settings:
+      # Speech detection threshold. Higher values ignore more background
+      # noise; 0.8 works well for laptop microphones.
+      thresh: 0.8
+      min_silence_ms: 192
+      min_speech_ms: 384
+      min_speech_continuation_ms: 192
+      # Minimum speech length and loudness to trigger barge-in (cancel a
+      # playing answer). Adjust if short words like "stop" are missed.
+      interrupt_min_speech_ms: 500
+      interrupt_min_level_dbfs: -32.0
+      speculative_reopen_ms: 400
+      smart_turn: true
+      smart_turn_max_wait_ms: 1200
+      smart_turn_incomplete_delay_ms: 350
+      smart_turn_cpu_count: 1
+  stt:
+    kind: stt
+    backend: openai
+    settings:
+      # Point at any OpenAI-compatible transcription endpoint. The bundled
+      # scripts/hippo_stt_server.py serves Parakeet on :8090.
+      openai_stt_base_url: http://127.0.0.1:8090/v1
+      openai_stt_model: parakeet-tdt-0.6b-v3-int8
+      openai_stt_response_format: json
+      openai_stt_timeout: 15
+  llm:
+    kind: llm
+    # Backend: "chat-completions" (works with any OpenAI-compatible API)
+    # or "responses-api" (OpenAI Responses API / llama.cpp).
+    backend: chat-completions
+    settings:
+      # The model name sent to the endpoint. Must match what your server
+      # expects (e.g. the --alias flag for llama-server, or a cloud model id).
+      model_name: local-qwen35-4b
+      # System prompt for voice conversations. Tune to your preference.
+      init_chat_prompt: >-
+        You are Hippo, a warm, friendly voice assistant. You are in a live
+        voice conversation; your words are spoken aloud. Keep most replies
+        to one or two short sentences; if the user asks for more detail,
+        give it. Begin every reply with a very short first clause of at
+        most four words (for example "Sure." or "Okay, so."), then continue.
+        Start with the answer and stop: no preamble, no markdown, no lists.
+        Say numbers naturally. Never mention writing, typing, chat or word
+        counts. Do not mention limits or add disclaimers unless asked.
+        Your name is Hippo; do not correct the user if they say it
+        differently. You have no tools or internet unless a tool is
+        explicitly available in this session; follow each tool's own rules,
+        and never claim a tool ran unless its reply said so. If a tool asks
+        you to confirm out loud, speak the question and wait. When the user
+        agrees, call the tool again with the same arguments; when they
+        decline, drop it. Only fetch a URL the user said or approved, and
+        mention web results can be outdated. If a tool reply says the user
+        pressed Send, confirm it in one short sentence. When a status notice
+        arrives, say it in one short sentence first, then continue.
+      # Send each sentence to TTS as soon as it is complete instead of
+      # waiting for a batch, so speech starts earlier.
+      stream_batch_sentences: 1
+      # Compact rolling history after this many turns.
+      chat_size: 8
+      # ── Bring your own LLM endpoint ──────────────────────────────────
+      # Any OpenAI-compatible /v1 endpoint works:
+      #   Local llama.cpp:  http://127.0.0.1:8080/v1
+      #   Ollama:           http://127.0.0.1:11434/v1
+      #   OpenAI:           https://api.openai.com/v1
+      #   Groq:             https://api.groq.com/openai/v1
+      #   Together:         https://api.together.xyz/v1
+      responses_api_base_url: http://127.0.0.1:8080/v1
+      # Leave empty for local servers that don't need auth.
+      responses_api_api_key: ""
+      responses_api_stream: true
+  tts:
+    kind: tts
+    backend: openai
+    settings:
+      # Point at any OpenAI-compatible TTS endpoint. The bundled
+      # scripts/hippo_tts_server.py serves goonj/Kokoro on :8091.
+      openai_tts_base_url: http://127.0.0.1:8091/v1
+      openai_tts_model: goonj-1-82M
+      openai_tts_voice: en_priya
+      openai_tts_response_format: pcm
+      openai_tts_sample_rate: 24000
+      openai_tts_speed: 1.2
+      openai_tts_timeout: 20
+
+pipelines:
+  hippo:
+    options:
+      enable_live_transcription: false
+    stages:
+      vad: vad
+      stt: stt
+      llm: llm
+      tts: tts
+
+tools:
+  filesystem:
+    roots:
+      - "~/Documents"
+      - "~/Desktop"
+      - "~/Downloads"
+      - "~/Projects"
+    # false enables fs_create_file / fs_append_file. Every write still
+    # asks for spoken approval first.
+    read_only: false
+    max_result_chars: 2000
+  windows_apps:
+    allowlist:
+      - "chrome"
+      - "notepad"
+      - "explorer"
+      - "excel"
+      - "whatsapp"
+      - "copilot"
+      - "microsoft store"
+  web:
+    search_cache_ttl_hours: 24
+    stock_cache_ttl_minutes: 10
+    fetch_max_chars: 5000
+    rate_limit_per_domain_seconds: 15
+  browser:
+    # Chrome DevTools port. Start Chrome with scripts/start-browser.ps1.
+    cdp_url: "http://127.0.0.1:9222"
+    max_text_chars: 5000
+    timeout_seconds: 10
+    load_wait_seconds: 8
+    max_type_chars: 500
+  email:
+    # auto: use the Gmail API over HTTPS when a sign-in exists, SMTP otherwise.
+    transport: "auto"
+    smtp_host: "smtp.gmail.com"
+    smtp_port: 587
+    preview:
+      enabled: true
+      port: 8765
+      open: true
+  background_jobs:
+    max_concurrent: 1
+    default_timeout_seconds: 300
+    stale_after_days: 7
+    notify_on_completion: true
+  knowledge:
+    roots:
+      - "~/Documents"
+    extensions: [".md", ".markdown", ".txt", ".rst", ".pdf", ".docx"]
+    max_file_mb: 2
+    max_files: 2000
+    index_seconds: 6
+  expenses:
+    currency: INR
+  assistant:
+    max_suggestions: 3
+  documents:
+    max_file_mb: 25
+    max_result_chars: 4000
+    max_pdf_pages: 30
+    stt_url: "http://127.0.0.1:8090/v1/audio/transcriptions"
+    stt_timeout_seconds: 60
+    max_media_mb: 100
+    max_media_seconds: 300
+    ocr_command: ""
+  clipboard:
+    watch: true
+    max_chars: 4000
+    max_items: 50
+    retention_days: 30
+  git:
+    roots:
+      - "~/Projects"
+    timeout_seconds: 20
+  sandbox:
+    timeout_seconds: 5
+    max_code_chars: 6000
+    max_output_chars: 4000
+    memory_limit_mb: 256
+  vault:
+    max_import_mb: 5
+  job_hunt:
+    resume_path: ""
+    excel_path: ""
+    applications_path: ""
+    jobspy_sites: [naukri, indeed, glassdoor]
+    amazon_country: IND
+    workday_companies:
+      - {tenant: salesforce, wd: wd12, site: External_Career_Site, name: Salesforce}
+      - {tenant: nvidia, wd: wd5, site: NVIDIAExternalCareerSite, name: NVIDIA}
+      - {tenant: cisco, wd: wd5, site: cisco_careers, name: Cisco}
+      - {tenant: intel, wd: wd1, site: External, name: Intel}
+      - {tenant: adobe, wd: wd5, site: external_experienced, name: Adobe}
+      - {tenant: mastercard, wd: wd1, site: CorporateCareers, name: Mastercard}
+    jsearch_api_key: ""
+    jsearch_country: in
+    require_posted_date: true
+    llm_scoring: true
+    llm_top_n: 20
+    llm_base_url: "http://127.0.0.1:8080/v1"
+    llm_model: "local-qwen35-4b"
+    llm_timeout_seconds: 20
+    llm_budget_seconds: 120
+    adzuna_app_id: ""
+    adzuna_app_key: ""
+    adzuna_country: in
+    india_only: true
+    companies:
+      greenhouse: [stripe, databricks, mongodb, rubrik]
+      lever: [meesho, zeta, cred]
+      ashby: [atlan]
+    portals: [jsearch, amazon, microsoft, google, workday, jobspy, jobiba, aidevboard, adzuna, shine, greenhouse, lever, ashby, remoteok, remotive, jobicy, himalayas, weworkremotely, jobspresso, web_leads]
+    per_portal_limit: 60
+    max_results: 300
+    max_age_days: 30
+    remote_ok: true
+
+mcp_servers:
+  filesystem: { enabled: true, command: "python", args: ["-m", "mcp_servers.filesystem_server"] }
+  windows_apps: { enabled: true, command: "python", args: ["-m", "mcp_servers.windows_app_server"] }
+  web_search: { enabled: true, command: "python", args: ["-m", "mcp_servers.web_search_server"] }
+  email: { enabled: true, command: "python", args: ["-m", "mcp_servers.email_server"] }
+  jobs: { enabled: true, command: "python", args: ["-m", "mcp_servers.jobs_server"] }
+  job_hunt: { enabled: true, command: "python", args: ["-m", "mcp_servers.job_hunt_server"] }
+  knowledge: { enabled: true, command: "python", args: ["-m", "mcp_servers.knowledge_server"] }
+  expenses: { enabled: true, command: "python", args: ["-m", "mcp_servers.expenses_server"] }
+  assistant: { enabled: true, command: "python", args: ["-m", "mcp_servers.assistant_server"] }
+  documents: { enabled: true, command: "python", args: ["-m", "mcp_servers.documents_server"] }
+  clipboard: { enabled: true, command: "python", args: ["-m", "mcp_servers.clipboard_server"] }
+  git: { enabled: true, command: "python", args: ["-m", "mcp_servers.git_server"] }
+  sandbox: { enabled: true, command: "python", args: ["-m", "mcp_servers.sandbox_server"] }
+  vault: { enabled: true, command: "python", args: ["-m", "mcp_servers.vault_server"] }
+  macros: { enabled: true, command: "python", args: ["-m", "mcp_servers.macros_server"] }
+  skills: { enabled: true, command: "python", args: ["-m", "mcp_servers.skills_server"] }
+  browser: { enabled: true, command: "python", args: ["-m", "mcp_servers.browser_server"] }
+
+background_jobs:
+  max_concurrent: 1
+  default_timeout_seconds: 300
+  stale_after_days: 7
+  notify_on_completion: true
+

@@ -1,0 +1,72 @@
+[project]
+name = "hippo-local-voice-agent"
+version = "0.1.0"
+description = "A local-first Indian English voice agent built on Hugging Face speech-to-speech"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "en-core-web-sm",
+    "cue-turn[full]",
+    "kokoro>=0.9.2",
+    "pywebrtc-audio==0.2.0",
+    "sherpa-onnx==2.0.3",
+    # Alternative CPU STT backend for scripts/hippo_stt_server.py
+    # (HIPO_STT_BACKEND=faster-whisper, model via scripts/download-whisper.ps1).
+    # The default backend stays sherpa-onnx/Parakeet: measured 2026-12-19 on
+    # the i5-13450HX, Parakeet beat faster-whisper small on both latency
+    # (139 ms vs 1106 ms p50) and WER (4.95% vs 9.89%). Kept installed so the
+    # opt-in backend works without a second environment.
+    "faster-whisper>=1.1,<2",
+    "speech-to-speech",
+    "mcp",
+    "PySide6>=6.12",
+    "aiohttp",
+    "beautifulsoup4",
+    "lxml",
+    "keyring",
+    "cryptography",
+    "pyyaml",
+    "google-auth",
+    "google-auth-oauthlib",
+    # The job hunt writes an Excel workbook and reads the resume (PDF, DOCX).
+    "openpyxl>=3.1",
+    "pypdf>=5.0",
+    "python-docx>=1.1",
+    # The Phase 4 pptx starter skill (skills/pptx/SKILL.md) builds slides with
+    # python-pptx inside the approval-gated sandbox.
+    "python-pptx>=1.0",
+    # Offline screen OCR (RapidOCR + ONNX Runtime, Apache-2.0/MIT). Pulls in
+    # opencv-python-headless, shapely, pyclipper, omegaconf, colorlog and six.
+    # Do NOT also install a Qt-enabled OpenCV next to PySide6.
+    "rapidocr>=3.10,<4",
+    # JobSpy reads Naukri, Indeed and Glassdoor postings for the job hunt.
+    "python-jobspy>=1.5",
+    # Pinned CUDA builds: plain PyPI torch is CPU-only on Windows and the Cue
+    # gate runs on the GPU (cue_device: cuda in configs/hippo.yaml). Windows
+    # only, because the vendored client pins a newer torch for macOS.
+    "torch==2.5.1+cu121 ; sys_platform == 'win32'",
+    "torchaudio==2.5.1+cu121 ; sys_platform == 'win32'",
+    "torchvision==0.20.1+cu121 ; sys_platform == 'win32'",
+    # transformers 5.24+ requires PyTorch >= 2.6; the Windows CUDA pins above
+    # keep torch 2.5.1, and the vendored fork only needs >= 5.18. Newer
+    # versions break Kokoro/goonj's CustomAlbert import in the TTS server.
+    "transformers==5.18.0",
+]
+
+[tool.uv]
+package = false
+# The vendored fork pins torch==2.11.0 on macOS while this project pins the
+# Windows CUDA build, so universal resolution fails. Resolve for Windows
+# only; add other environments here once their torch story is settled.
+environments = ["sys_platform == 'win32'"]
+# The PyTorch CUDA index and PyPI both carry torch; consider versions from
+# both indexes.
+index-strategy = "unsafe-best-match"
+
+[tool.uv.sources]
+en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }
+speech-to-speech = { path = "vendor/speech-to-speech", editable = true }
+cue-turn = { git = "https://github.com/IOTEverythin/cue", rev = "c8e8a67960a776377a96624b4f9104bc4bc69bc5" }
+
+[[tool.uv.index]]
+name = "pytorch-cu121"
+url = "https://download.pytorch.org/whl/cu121"
