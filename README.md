@@ -88,22 +88,18 @@ llama-server.exe --model models\qwen35-4b\Qwen3.5-4B-UD-Q4_K_XL.gguf `
 
 Or use Ollama, vLLM, or a cloud API. See [Configuration](#configuration) below.
 
-### 4. Start the voice services
+### 4. Start everything
 
 ```powershell
-# STT server (:8090)
-.\scripts\start-stt.ps1
-
-# TTS server (:8091)
-.\scripts\start-tts.ps1
+.\start.ps1
 ```
 
-### 5. Launch the GUI
+One command starts the STT server (:8090) and the TTS server (:8091), waits
+for them, then launches the desktop GUI (which starts the voice server on
+:8770 itself). From cmd: `powershell -ExecutionPolicy Bypass -File start.ps1`.
 
-```powershell
-.\scripts\start-hippo.ps1
-```
-
+Prefer running the pieces yourself? Use `scripts\start-stt.ps1`,
+`scripts\start-tts.ps1` and `scripts\start-hippo.ps1` in separate terminals.
 The GUI connects to the voice server on :8770 and starts listening.
 
 ## Configuration

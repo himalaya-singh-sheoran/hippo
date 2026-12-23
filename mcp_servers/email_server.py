@@ -312,7 +312,7 @@ _SPOKEN_SYMBOLS = (
     ("dot", "."),
 )
 # When a model glued the spoken words into the address anyway, for example
-# "alice7@therateexample.com", strip them before refusing.
+# "alice7@therategmail.com", strip them before refusing.
 _LEFTOVER_SYMBOL_WORDS = ("attherate", "therate", "the rate", "at rate")
 _REPEAT_WORDS = {"double": 2, "dabla": 2, "duble": 2, "dobal": 2, "triple": 3}
 _REPEAT_PATTERN = re.compile(
@@ -323,9 +323,8 @@ _REPEAT_PATTERN = re.compile(
 def normalize_spoken_address(text: str) -> str:
     """Turn a dictated address into its written form.
 
-    "H S S H E O R A N 26 at the rate gmail dot com" becomes
-    "alice7@example.com". Anything that still is not an address is left for
-    the caller to refuse.
+    "a l i c e 7 at the rate gmail dot com" becomes "alice7@gmail.com".
+    Anything that still is not an address is left for the caller to refuse.
     """
     lowered = f" {text.lower()} "
     for spoken, symbol in _SPOKEN_SYMBOLS:
@@ -350,8 +349,8 @@ def _looks_glued(address: str) -> bool:
 def _strip_leftover_symbol_words(address: str) -> str:
     """Remove spoken-symbol words a model glued inside an address.
 
-    "alice7@therate@example.com" becomes "alice7@example.com" and
-    "alice7attherateexample.com" becomes "alice7@example.com". Only tried
+    "alice7@therate@gmail.com" becomes "alice7@gmail.com" and
+    "alice7attherategmail.com" becomes "alice7@gmail.com". Only tried
     when the plain normalisation did not give a valid address, so a real
     domain that happens to contain these letters is never touched.
     """
@@ -1009,7 +1008,7 @@ TOOLS: list[dict[str, Any]] = [
             "line for approval before anything is sent. Build the address yourself "
             "and call this tool right away: join dictated letters with no spaces, "
             "\"at the rate\" or \"therate\" means @, and \"dot\" means . — so "
-            "\"h s s h e o r a n 26 at the rate gmail dot com\" is alice7@example.com. "
+            "\"a l i c e 7 at the rate gmail dot com\" is alice7@gmail.com. "
             "Never write the words \"at\", \"the\" or \"rate\" inside the address. "
             "The draft reply already reads the address back for the user to correct; "
             "do not ask about it first."

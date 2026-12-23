@@ -48,8 +48,27 @@ if ($llmUrl) {
     Write-Host "[WARN] Could not read LLM base_url from config." -ForegroundColor Yellow
 }
 
+# ── Service tuning ─────────────────────────────────────────────────────────
+# CPU partitioning from scripts/start-stt.ps1 and scripts/start-tts.ps1:
+# STT gets logical CPUs 2-5 and TTS gets 6-9 at High priority, so synthesis
+# stays ahead of playback and transcription stays ahead of the turn.
+# Unpinned, both share cores with the voice pipeline and turn latency
+# balloons from ~2 s to 10+ s. The values suit a 6P+4E laptop CPU
+# (e.g. i5-13450HX); set HIPO_STT_CPU_AFFINITY / HIPO_TTS_CPU_AFFINITY
+# before running this script to change them for another layout.
+
 # ── Start STT server (background) ──────────────────────────────────────────
 Write-Host "`n[1/3] Starting Parakeet STT on :8090..." -ForegroundColor Cyan
+if (-not $env:HIPO_PARAKEET_MODEL_DIR) {
+    $env:HIPO_PARAKEET_MODEL_DIR = Join-Path $projectRoot 'models\sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8'
+}
+if (-not $env:HIPO_STT_THREADS) { $env:HIPO_STT_THREADS = '4' }
+if (-not $env:HIPO_STT_CPU_AFFINITY) { $env:HIPO_STT_CPU_AFFINITY = '2-5' }
+$env:OMP_NUM_THREADS = '4'
+$env:TORCH_NUM_THREADS = '4'
+$env:KMP_BLOCKTIME = '0'
+$env:OMP_WAIT_POLICY = 'PASSIVE'
+
 $sttProcess = Start-Process -FilePath (Join-Path $projectRoot '.venv\Scripts\uvicorn.exe') `
     -ArgumentList 'hippo_stt_server:app', '--app-dir', (Join-Path $projectRoot 'scripts'), '--host', '127.0.0.1', '--port', '8090' `
     -WorkingDirectory $projectRoot `
@@ -59,15 +78,14 @@ $sttProcess = Start-Process -FilePath (Join-Path $projectRoot '.venv\Scripts\uvi
 
 # ── Start TTS server (background) ──────────────────────────────────────────
 Write-Host "[2/3] Starting goonj TTS on :8091..." -ForegroundColor Cyan
-$ttsEnv = @{
-    HIPO_TTS_DEVICE = 'cpu'
-    HIPO_TTS_THREADS = '4'
-    HIPO_TTS_FIRST_CHARS = '40'
-    HF_HUB_OFFLINE = '1'
-    TRANSFORMERS_OFFLINE = '1'
-    HF_HUB_DISABLE_TELEMETRY = '1'
-}
-foreach ($kv in $ttsEnv.GetEnumerator()) { [System.Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, 'Process') }
+if (-not $env:HIPO_TTS_DEVICE) { $env:HIPO_TTS_DEVICE = 'cpu' }
+if (-not $env:HIPO_TTS_THREADS) { $env:HIPO_TTS_THREADS = '4' }
+if (-not $env:HIPO_TTS_CPU_AFFINITY) { $env:HIPO_TTS_CPU_AFFINITY = '6-9' }
+if (-not $env:HIPO_TTS_PRIORITY) { $env:HIPO_TTS_PRIORITY = 'high' }
+if (-not $env:HIPO_TTS_FIRST_CHARS) { $env:HIPO_TTS_FIRST_CHARS = '40' }
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+$env:HF_HUB_DISABLE_TELEMETRY = '1'
 
 $ttsProcess = Start-Process -FilePath $python `
     -ArgumentList '-u', (Join-Path $projectRoot 'scripts\hippo_tts_server.py') `

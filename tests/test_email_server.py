@@ -19,6 +19,10 @@ TEMP_DIR = Path(tempfile.mkdtemp(prefix="hippo-email-"))
 os.environ["HIPO_EMAIL_DB"] = str(TEMP_DIR / "hippo.db")
 # The preview server must run, but no browser window may open during a check.
 os.environ["HIPO_EMAIL_PREVIEW_OPEN"] = "0"
+# The send tests must not depend on a stored credential: the env override is
+# checked before the keyring, so the checks run the same on any machine.
+os.environ["HIPO_SMTP_USER"] = "test@hippo.local"
+os.environ["HIPO_SMTP_PASSWORD"] = "test-password"
 
 from mcp_servers import email_server as server  # noqa: E402
 
@@ -84,10 +88,11 @@ def test_spoken_address_normalisation() -> None:
         "alice7 at therate example.com": "alice7@example.com",
         "alice7 at the red example.com": "alice7@example.com",
         "alice7 at d rate example.com": "alice7@example.com",
-        # Addresses a model built by gluing the spoken words in.
-        "alice7@therate@example.com": "alice7@example.com",
-        "alice7@therateexample.com": "alice7@example.com",
-        "alice7attherateexample.com": "alice7@example.com",
+        # Addresses a model built by gluing the spoken words in. The glued
+        # symbol words are only stripped in front of well-known providers.
+        "alice7@therate@gmail.com": "alice7@gmail.com",
+        "alice7@therategmail.com": "alice7@gmail.com",
+        "alice7attherategmail.com": "alice7@gmail.com",
     }
     for spoken, expected in cases.items():
         assert server.resolve_recipient(spoken) == expected, spoken
