@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -37,6 +38,50 @@ from orchestrator.tool_link import ToolCatalogue, load_config
 from orchestrator.workspace import set_active_workspace
 
 logger = logging.getLogger(__name__)
+
+_GREETING_ONLY = {
+    "hi", "hello", "hey", "yo", "namaste", "good morning", "good afternoon",
+    "good evening", "hi hippo", "hello hippo", "hey hippo",
+}
+
+
+_WAKE_PREFIX_RE = re.compile(
+    r"^(?:hi|hello|hey)\s+(?:hippo|hipo|pope|poppy|po)\b[\s,.:;!\-–—]*",
+    re.IGNORECASE,
+)
+_LEADING_FILLER_RE = re.compile(r"^(?:uh|uhh|um|umm|er|erm)\b[\s,.:;!\-–—]*", re.IGNORECASE)
+
+
+def _auto_session_title(source: str, existing_titles: set[str]) -> str | None:
+    cleaned = " ".join(str(source or "").split()).strip(" .,:;!?-–—\"'")
+    if not cleaned:
+        return None
+    if cleaned.lower() in _GREETING_ONLY:
+        return None  # Wait for a real topic instead of naming every tab "hello"
+    # Strip optional wake prefix, including STT typos of "Hippo":
+    # "Hi Po. Uh check my expenses" and "Hi Hippo, check my expenses" both
+    # become clean topic titles. A bare name like "Pope Francis" is untouched.
+    match = _WAKE_PREFIX_RE.match(cleaned)
+    if match:
+        rest = cleaned[match.end():].strip(" ,.:;!-–—")
+        if rest:
+            cleaned = rest
+    cleaned = _LEADING_FILLER_RE.sub("", cleaned).strip(" ,.:;!-–—")
+    if not cleaned:
+        return None
+    if re.search(r"\.[A-Za-z0-9]{1,6}$", cleaned):
+        title = cleaned  # keep attachment names exactly as the file is named
+    else:
+        title = cleaned[0].upper() + cleaned[1:]
+    if len(title) > 44:
+        title = title[:43].rstrip() + "…"
+    candidate = title
+    counter = 2
+    lowered_existing = {t.lower() for t in existing_titles}
+    while candidate.lower() in lowered_existing:
+        candidate = f"{title} ({counter})"
+        counter += 1
+    return candidate
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "configs" / "hippo.yaml"
@@ -160,6 +205,13 @@ class LocalBackend:
         # The tools thread owns the MCP event loop; closing the catalogue there
         # keeps the subprocess transports on the loop that created them.
         self._tools_stop.set()
+        with self._catalogue_lock:
+            loop = self._tools_loop
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=10)
         try:
@@ -187,11 +239,36 @@ class LocalBackend:
     def set_gui_setting(self, key: str, value: Any) -> None:
         self.store.set_setting("gui." + key, json.dumps(value, ensure_ascii=False))
 
+    def filler_enabled(self) -> bool:
+        """Read runtime.client.filler_enabled from hippo.yaml (default True)."""
+        config = self._load_config()
+        runtime = config.get("runtime") if isinstance(config.get("runtime"), dict) else {}
+        client = runtime.get("client") if isinstance(runtime.get("client"), dict) else {}
+        value = client.get("filler_enabled", True)
+        if isinstance(value, str):
+            return value.strip().lower() not in {"0", "false", "no", "off"}
+        return bool(value)
+
+    def set_filler_enabled(self, enabled: bool) -> None:
+        """Persist the cue toggle and apply it live to the voice tool executor."""
+        value = bool(enabled)
+        self._write_updates([(["runtime", "client", "filler_enabled"], value)])
+        try:
+            from orchestrator import voice_tools
+
+            setter = getattr(
+                getattr(voice_tools, "execute_tool", None), "set_filler_enabled", None
+            )
+            if callable(setter):
+                setter(value)
+        except Exception:  # noqa: BLE001 - settings must save even if voice is offline
+            logger.exception("Could not apply the filler toggle live")
+
     # -- sessions ---------------------------------------------------------
     def sessions(self) -> list[dict[str, Any]]:
         sessions = self.store.list_sessions()
         if not sessions:
-            self.store.create_session("New session")
+            self.store.create_session("New chat")
             sessions = self.store.list_sessions()
         favorites = set(self.favorites())
         for session in sessions:
@@ -235,8 +312,8 @@ class LocalBackend:
         self.set_gui_setting("active_session", chosen["id"])
         return chosen
 
-    def create_session(self, title: str = "New session") -> dict[str, Any]:
-        session = self.store.create_session(title or "New session")
+    def create_session(self, title: str = "New chat") -> dict[str, Any]:
+        session = self.store.create_session(title or "New chat")
         self.set_gui_setting("active_session", session["id"])
         return session
 
@@ -667,10 +744,14 @@ class LocalBackend:
             "new chat", "new session", ""
         }:
             source = clean or meta[0]["name"]
-            title = " ".join(source.split())[:44]
-            if len(source) > 44:
-                title = title.rstrip() + "..."
-            self.store.update_session(session_id, title=title)
+            existing = {
+                str(s.get("title") or "")
+                for s in self.store.list_sessions()
+                if str(s.get("id")) != str(session_id)
+            }
+            new_title = _auto_session_title(source, existing)
+            if new_title:
+                self.store.update_session(session_id, title=new_title)
         payload: dict[str, Any] = {"text": clean}
         if meta:
             payload["attachments"] = meta
@@ -840,7 +921,11 @@ class LocalBackend:
                 with self._catalogue_lock:
                     self._tools_starting = False
 
-            self._tools_stop.wait()
+            # Keep the loop running so Refresh, server toggles and tool calls
+            # can run on it after startup. Stopping it here made every later
+            # reload hang until its timeout.
+            if not self._tools_stop.is_set():
+                loop.run_forever()
             with self._catalogue_lock:
                 catalogue = self._catalogue
             if catalogue is not None:

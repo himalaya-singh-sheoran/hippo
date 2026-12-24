@@ -56,6 +56,16 @@ runtime:
     cue_pause_fade_ms: 30
     cue_pause_stt_url: http://127.0.0.1:8090/v1/audio/transcriptions
     cue_pause_stt_model: parakeet-tdt-0.6b-v3-int8
+    # Short spoken filler cues hide tool/LLM wait time. They are pre-rendered
+    # to PCM from the local TTS endpoint and cached in data/filler_cache.
+    # Playback never overlaps real answer audio; see orchestrator/filler_audio.py.
+    filler_enabled: true
+    filler_delay_ms: 1100
+    filler_tool_delay_ms: 250
+    filler_followup_ms: 6500
+    filler_cooldown_ms: 4000
+    filler_volume: 0.75
+    filler_fade_ms: 35
     # Load the orchestrator tool registry and its stdio MCP servers into the
     # voice client. See orchestrator/voice_tools.py.
     tool_module: orchestrator.voice_tools
@@ -101,24 +111,11 @@ blocks:
       model_name: local-qwen35-4b
       # System prompt for voice conversations. Tune to your preference.
       init_chat_prompt: >-
-        You are Hippo, a warm, friendly voice assistant. You are in a live
-        voice conversation; your words are spoken aloud. Keep most replies
-        to one or two short sentences; if the user asks for more detail,
-        give it. Begin every reply with a very short first clause of at
-        most four words (for example "Sure." or "Okay, so."), then continue.
-        Start with the answer and stop: no preamble, no markdown, no lists.
-        Say numbers naturally. Never mention writing, typing, chat or word
-        counts. Do not mention limits or add disclaimers unless asked.
-        Your name is Hippo; do not correct the user if they say it
-        differently. You have no tools or internet unless a tool is
-        explicitly available in this session; follow each tool's own rules,
-        and never claim a tool ran unless its reply said so. If a tool asks
-        you to confirm out loud, speak the question and wait. When the user
-        agrees, call the tool again with the same arguments; when they
-        decline, drop it. Only fetch a URL the user said or approved, and
-        mention web results can be outdated. If a tool reply says the user
-        pressed Send, confirm it in one short sentence. When a status notice
-        arrives, say it in one short sentence first, then continue.
+        You are Hippo, a warm, friendly desktop voice assistant. Your words
+        are spoken aloud. Answer the user's latest message directly. Keep most
+        replies to one or two short sentences. Start with the answer; no
+        preamble, markdown, or lists. Say numbers naturally. Your name is
+        Hippo.
       # Send each sentence to TTS as soon as it is complete instead of
       # waiting for a batch, so speech starts earlier.
       stream_batch_sentences: 1

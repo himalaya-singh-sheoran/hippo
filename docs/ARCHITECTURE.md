@@ -97,6 +97,39 @@ pipeline rather than rewriting audio capture:
 - Tool events (permission cards, trace rows) flow from
   `voice_tools.HippoToolExecutor` through an event sink installed by the
   Realtime client.
+- Spoken filler cues: `orchestrator/filler_audio.py` runs inside the tool
+  executor (parent process, via vendor hooks `set_playback`, `on_client_event`
+  and `on_muted`). It pre-renders cue PCM from the local TTS endpoint into
+  `data/filler_cache/<model>_<voice>_<speed>/` and retries synthesis in the
+  background (throttled) while cues are missing, so a late-booting TTS server
+  recovers mid-session. At most three cues play per slow turn on a separate
+  `PlaybackBuffer` filler track that is only written while no assistant audio
+  is buffered or playing: two ambient cues (the generic thinking cue and the
+  follow-up check-in, cooldown-spaced) plus one tool narration. The narration
+  is built from the tool call itself (`web_search`/`kb_search` queries become
+  "Searching the web for …"), synthesised on the spot through the same TTS
+  endpoint and disk-cached; the cached domain cue is the fallback when
+  synthesis is slow (past `NARRATION_FALLBACK_MS`) or fails, and the generic
+  timer is re-armed after the fallback deadline so it can never grab the slot
+  first and block the specific cue via the cooldown. Barge-in, mute,
+  approvals, session switch and stop cancel cues through `ToolCanceller`
+  hooks with a short fade; assistant `append()` drops the track at once so
+  the two never overlap, and `play_filler` rejects cues that arrive after
+  answer audio has started (they would otherwise resurface in a streaming
+  gap). The same module logs one count-only `turn_timing` line per voice
+  turn; narration text is never logged, stored or sent anywhere.
+- Live activity: `hippo_gui/progress.py` maps engine events
+  (`EngineStepTracker`) onto one `ActivityTraceWidget` per user turn, placed
+  directly above that turn's reply in the chat transcript. A completed
+  `response_done` that made a tool call keeps the same trace open for the
+  follow-up round; only the final response closes and collapses it unless the
+  user pinned it open. Internal `mcplink` lookup calls and trivial thinking
+  rows are skipped, a turn whose only call was a hidden lookup keeps its
+  follow-up as `Thinking`, a real tool round shows as `Reviewing results`,
+  running tool rows use labels like `Searching web for “query”`, and step details
+  size to their text (lines × line height plus padding) while capped by
+  `max_detail_height`; step details animate with `maximumHeight` and reset to
+  `QWIDGETSIZE_MAX` so nested payloads can grow.
 - Typed chat runs in-process through `backend.py`, which talks to the
   orchestrator modules directly (no HTTP server, no API token): sessions via
   `session_store`, model streaming via `model_providers` (chat completions),
@@ -149,6 +182,15 @@ All thresholds, timings, and endpoint URLs live in `configs/hippo.yaml`
   barge-in cancel the server keeps only the heard part of the assistant
   turn, cut on a word boundary. A turn with a pending tool call is dropped
   whole.
+- **Spoken filler cues**: after `filler_delay_ms` of silence (or when a real
+  tool starts) the client may play a short cue from a separate filler track,
+  and a tool call is narrated specifically ("Searching the web for …") with
+  the cached domain cue as fallback. A turn plays at most two ambient cues
+  plus one tool narration; a slow first pass can no longer burn the slot a
+  late tool cue needs. A cue stops on the first real audio chunk, a barge-in,
+  mute, approval prompt or disconnect. Cues are never sent to the server,
+  chat history or the prompt; TTS failure stays silent and is retried in the
+  background while cues are missing.
 - **Rolling compaction**: the voice path compacts history every `chat_size`
   turns using the vendor compactor.
 - **Provider failure fallback**: an LLM timeout or error ends the turn and
@@ -186,9 +228,20 @@ model → tool-link → tool_settings (enable + overrides)
   the handler with a configurable timeout, and cuts results to the
   configured limit. A validation error names the allowed fields and one
   example object and tells the model to fix the call once.
-- `tool_link.search` adds a small curated synonym map and writes a
-  `tool_search` metric line (query and result count, no transcript) for a
-  zero-result search.
+- `tool_link.search` and the voice `mcplink` search share `tool_search.py`:
+  Hinglish normalization, stopword removal, plural/verb stemming, a
+  per-domain synonym map, fuzzy name matching, and `web_search` as a
+  low-ranked fallback for general questions that name no tool keyword.
+  `tool_link.search` writes a `tool_search` metric line (query and result
+  count, no transcript) for a zero-result search. The voice prompt adds one
+  short `tool_link` block only when tools are available: it says how to use
+  `mcplink` and tells the model to search it first for requests that need a
+  tool. The base voice prompt stays minimal; the workbench prompt has a short
+  `tool-link` block under the same rule.
+- `mcp_client.py` starts MCP servers concurrently (at most six at once) so
+  the Tools panel loads faster. The GUI tools thread keeps its event loop
+  running after startup, so Refresh and server toggles reload the catalogue
+  without hanging; per-server switches also apply to the live voice path.
 - `tool_cancel.py` cancels pending tool tasks on barge-in so a stopped
   answer does not keep working.
 - `guardrails.py` screens tool output for prompt-injection phrases before
@@ -377,7 +430,7 @@ value overrides a default location; defaults live under `data/`.
 | Section | Contents |
 |---------|----------|
 | `models` | Optional second endpoint and `models.routing` task map |
-| `runtime` | Logging, thread count, server host/port, client settings (AEC, Cue, interrupt, tool module) |
+| `runtime` | Logging, thread count, server host/port, client settings (AEC, Cue, interrupt, filler cues/timeouts/volume, tool module) |
 | `blocks` | `vad`, `stt`, `llm`, `tts` — the pipeline, including `init_chat_prompt` and the LLM endpoint |
 | `pipelines` | Pipeline options (live transcription, stage wiring) |
 | `tools` | Filesystem roots, app allowlist, web limits, browser CDP, email transport, background jobs, knowledge, job hunt, expenses, assistant, documents, clipboard, git, sandbox, vault |
@@ -417,10 +470,12 @@ hippo/
 | `agent_runtime.py` | Typed-chat run controller (used in-process by the GUI backend): builds the prompt, streams the model, dispatches tools, records usage |
 | `context_manager.py` | Token counting, structured summary validation, prompt budget |
 | `job_handlers.py` | Shared `web_search` and `job_matching` job handlers |
-| `tool_link.py` | The `tool-link` meta-tool: list / search / describe / call, plus the search index |
+| `tool_link.py` | The `tool-link` meta-tool: list / search / describe / call |
+| `tool_search.py` | Shared natural-language tool ranking for `tool-link` and the voice `mcplink` gateway |
 | `tool_registry.py` | Tool schema, approval gate, timeout, result truncation, dispatch |
 | `tool_settings.py` | Global + per-session overrides, mandatory approval list |
 | `tool_cancel.py` | Barge-in hook that cancels pending tool tasks |
+| `filler_audio.py` | Cached spoken filler cues, filler playback state machine, count-only turn timing logs |
 | `guardrails.py` | Tool-output screening before the model sees it |
 | `mcp_client.py` | Starts MCP servers over stdio, handshakes, lists tools, routes calls |
 | `session_store.py` | SQLite schema for sessions, events, runs, settings, connections, approvals |
@@ -438,7 +493,7 @@ hippo/
 | `subagent.py` | Bounded child-run engine and limits |
 | `macros.py` | Macro model, blocked-tool sandbox, runner rules |
 | `skills.py` | Skill package loader: parsing/validation, CRUD, import/export, starter seeding |
-| `voice_tools.py` | Builds the voice-path tool registry and wires MCP servers into the Realtime client |
+| `voice_tools.py` | Builds the voice-path tool registry and wires MCP servers into the Realtime client; honours Settings → Tools toggles |
 
 ---
 
@@ -450,9 +505,11 @@ hippo/
 2. The Realtime server builds the prompt from the session history, pinned
    preferences, and the rolling summary.
 3. The model streams; each finished sentence goes to TTS immediately.
-4. TTS renders PCM; the client plays it and reports playback progress.
-5. Cue watches the microphone while Hippo speaks and can emit STOP or PAUSE.
-6. A STOP cancels the answer; the server keeps only the heard portion.
+4. While the model or a tool is slow, the filler controller may play a cached
+   cue on its low-priority track; real answer PCM stops it immediately.
+5. TTS renders PCM; the client plays it and reports playback progress.
+6. Cue watches the microphone while Hippo speaks and can emit STOP or PAUSE.
+7. A STOP cancels the answer; the server keeps only the heard portion.
 
 ### A tool call
 

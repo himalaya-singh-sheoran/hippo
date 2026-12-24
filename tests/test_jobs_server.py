@@ -258,6 +258,7 @@ def test_updates_read_finished_jobs_after_a_cursor() -> None:
         "id": new,
         "type": "web_search",
         "status": "completed",
+        "completed_at": "2026-12-14T11:10:00+00:00",
         "summary": "2 matches found",
     }
     assert payload["jobs"][ids.index(failed)]["summary"] == "site was slow"

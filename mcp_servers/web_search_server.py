@@ -50,6 +50,7 @@ SEARCH_RESULTS = 5
 MAX_SEARCH_CHARS = 2500
 SEARCH_CACHE_TTL_HOURS = 24.0
 RATE_LIMIT_SECONDS = 15.0
+SEARCH_RATE_LIMIT_SECONDS = 2.0
 STOCK_SYMBOL = re.compile(r"^[A-Za-z0-9.^=-]{1,20}$")
 
 
@@ -226,7 +227,7 @@ def search_web(args: dict[str, Any]) -> str:
     # The full HTML page answers 202 without results for a plain client. The
     # lite page answers 200 and keeps the same links and snippets.
     url = "https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote_plus(query)
-    _rate_limit("lite.duckduckgo.com")
+    _rate_limit("lite.duckduckgo.com", SEARCH_RATE_LIMIT_SECONDS)
     html = _http_get(url)
     soup = BeautifulSoup(html, "html.parser")
     rows: list[str] = []

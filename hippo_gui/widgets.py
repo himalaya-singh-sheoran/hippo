@@ -111,7 +111,14 @@ class ToggleSwitch(QAbstractButton):
         self.setFixedSize(self.sizeHint())
 
     def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(28, 16) if self._small else QSize(36, 20)
+        return QSize(32, 18) if self._small else QSize(40, 22)
+
+    def setChecked(self, checked: bool) -> None:  # type: ignore[override]
+        super().setChecked(checked)
+        if self.signalsBlocked():
+            self._anim.stop()
+            self._offset = 1.0 if checked else 0.0
+            self.update()
 
     def set_theme(self, theme: str) -> None:
         self._theme = theme
@@ -159,42 +166,50 @@ class ToggleSwitch(QAbstractButton):
         p = palette(self._theme)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        w, h = self.width(), self.height()
+        w, h = float(self.width()), float(self.height())
         enabled = self.isEnabled()
-        rect = QRectF(0.5, 0.5, w - 1, h - 1)
         checked = self.isChecked()
+        rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        radius = rect.height() / 2.0
+
         if not enabled:
             track = qcolor(p["disabled_bg"])
             border = qcolor(p["border_soft"])
+        elif checked:
+            track = qcolor(p["accent"])
+            border = qcolor(p["accent"])
         else:
-            track = qcolor(p["accent"] if checked else p["input_bg"])
-            border = qcolor(p["accent"] if checked else p["border_strong"])
-            if self._hover and not checked:
-                border = qcolor(p["accent_border"]) if p["accent_border"].startswith("#") else qcolor(p["accent"])
-        if self._hover and enabled and not checked:
-            painter.setPen(QPen(_with_alpha(qcolor(p["accent"]), 70), 1.0))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(rect.adjusted(-1.0, -1.0, 1.0, 1.0), (h + 2) / 2, (h + 2) / 2)
-        painter.setPen(QPen(border, 1.0))
+            track = qcolor(p["toggle_off_bg"])
+            border = qcolor(p["accent_border"]) if self._hover else qcolor(p["toggle_off_border"])
+
+        painter.setPen(QPen(border, 1.25))
         painter.setBrush(track)
-        painter.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
-        thumb_d = (13 if h >= 19 else 10) if self._small else 14
-        margin = 2.0
-        left = margin + self._offset * (w - thumb_d - margin * 2 - 1)
-        thumb = QRectF(left, (h - thumb_d) / 2, thumb_d, thumb_d)
+        painter.drawRoundedRect(rect, radius, radius)
+
+        margin = 3.0
+        thumb_d = h - margin * 2.0
+        left = margin + self._offset * (w - thumb_d - margin * 2.0)
+        thumb = QRectF(left, margin, thumb_d, thumb_d)
+
+        # Subtle drop shadow so the white knob pops on both OFF and ON tracks
+        if enabled:
+            shadow = QColor(36, 31, 24, 52) if self._theme == "light" else QColor(0, 0, 0, 105)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(shadow)
+            painter.drawEllipse(thumb.translated(0.0, 1.0))
+
         painter.setPen(Qt.PenStyle.NoPen)
-        if not enabled:
-            thumb_color = qcolor(p["disabled_text"])
-        else:
-            thumb_color = qcolor(p["send_text"])
-        painter.setBrush(thumb_color)
+        painter.setBrush(qcolor(p["disabled_text"]) if not enabled else qcolor(p["toggle_thumb"]))
         painter.drawEllipse(thumb)
+
         if self.hasFocus():
-            ring = QPainterPath()
-            ring.addRoundedRect(rect.adjusted(-0.5, -0.5, 0.5, 0.5), rect.height() / 2, rect.height() / 2)
             painter.setPen(QPen(qcolor(p["accent"]), 1.5))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(ring)
+            painter.drawRoundedRect(
+                rect.adjusted(-0.5, -0.5, 0.5, 0.5),
+                radius + 0.5,
+                radius + 0.5,
+            )
         painter.end()
 
 
@@ -273,6 +288,7 @@ class IconButton(QAbstractButton):
         p = palette(self._theme)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         enabled = self.isEnabled()
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         if self._active and enabled:
@@ -463,6 +479,7 @@ class DropdownButton(QPushButton):
         p = palette(self._theme)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         color = p["text_faint"] if self.isEnabled() else p["disabled_text"]
         pix = icon_pixmap("chevron", color, 11)
         x = max(6, self.width() - 22)
@@ -724,6 +741,9 @@ def clear_layout(layout: Any) -> None:
         item = layout.takeAt(0)
         widget = item.widget()
         if widget is not None:
+            # Hide first: setParent(None) on a visible widget makes it a
+            # top-level window, which flashes on screen for a moment.
+            widget.hide()
             widget.setParent(None)
             widget.deleteLater()
         else:
@@ -1593,6 +1613,7 @@ class ToastManager:
         if frame in self.toasts:
             self.toasts.remove(frame)
         try:
+            frame.hide()
             frame.setParent(None)
             frame.deleteLater()
         except RuntimeError:
@@ -2133,3 +2154,56 @@ class ThemedDialog(QDialog):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return None
         return dialog.input.text().strip() if dialog.input is not None else None
+
+
+class ElidedLabel(QLabel):
+    """Single-line QLabel that elides to its real width without expanding layouts."""
+
+    def __init__(
+        self,
+        text: str = "",
+        parent: QWidget | None = None,
+        *,
+        mode: Qt.TextElideMode = Qt.TextElideMode.ElideRight,
+    ) -> None:
+        super().__init__("", parent)
+        self._full_text = str(text or "")
+        self._mode = mode
+        self._custom_tooltip: str | None = None
+        self.setWordWrap(False)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+        self._apply_elide()
+
+    def setText(self, text: str) -> None:  # type: ignore[override]
+        self._full_text = str(text or "")
+        self._apply_elide()
+
+    def setToolTip(self, tooltip: str) -> None:  # type: ignore[override]
+        self._custom_tooltip = str(tooltip or "")
+        super().setToolTip(self._custom_tooltip)
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(0, self.fontMetrics().height() + 2)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(0, self.fontMetrics().height() + 2)
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._apply_elide()
+
+    def _apply_elide(self) -> None:
+        available = max(0, self.contentsRect().width())
+        if available > 0:
+            elided = self.fontMetrics().elidedText(self._full_text, self._mode, available)
+        else:
+            elided = self._full_text
+        super().setText(elided)
+        if self._custom_tooltip is None:
+            super().setToolTip(
+                self._full_text if available > 0 and elided != self._full_text else ""
+            )

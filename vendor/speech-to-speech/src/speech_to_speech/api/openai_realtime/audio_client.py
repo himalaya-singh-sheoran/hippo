@@ -98,6 +98,16 @@ class RealtimeAudioClientConfig:
     cue_pause_fade_ms: float = 30.0
     cue_pause_stt_url: str = "http://127.0.0.1:8090/v1/audio/transcriptions"
     cue_pause_stt_model: str = "parakeet-tdt-0.6b-v3-int8"
+    # Spoken filler cue settings. The tool module owns synthesis/cache and the
+    # turn state machine; these values only reach it through hippo.yaml and
+    # let validate_config accept the runtime.client keys.
+    filler_enabled: bool = True
+    filler_delay_ms: int = 1100
+    filler_tool_delay_ms: int = 250
+    filler_followup_ms: int = 6500
+    filler_cooldown_ms: int = 4000
+    filler_volume: float = 0.75
+    filler_fade_ms: int = 35
     log_transcripts: bool = False
     connection_retry_timeout_s: float = 30.0
     tools: list[dict[str, Any]] = field(default_factory=list)
@@ -113,6 +123,16 @@ class RealtimeAudioClientConfig:
             raise ValueError("Echo cancellation cannot be combined with blocking the microphone during playback")
         if min(self.cue_pause_auto_resume_ms, self.cue_false_stop_ms, self.cue_pause_fade_ms) < 0:
             raise ValueError("cue pause timers must be non-negative")
+        if min(
+            self.filler_delay_ms,
+            self.filler_tool_delay_ms,
+            self.filler_followup_ms,
+            self.filler_cooldown_ms,
+            self.filler_fade_ms,
+        ) < 0:
+            raise ValueError("filler timers must be non-negative")
+        if not 0 <= self.filler_volume <= 2:
+            raise ValueError("filler_volume must be a number between 0 and 2")
         if any(not isinstance(voice, str) or not voice.strip() for voice in self.voice_choices):
             raise ValueError("voice_choices must contain non-empty voice names")
         self.voice_choices = list(dict.fromkeys(self.voice_choices))
@@ -285,6 +305,12 @@ class PlaybackBuffer:
         self._paused = False
         self._gain = 1.0
         self._fade_samples = 0
+        # Filler PCM is a separate low-priority track: it plays only while no
+        # assistant audio is playing and never changes assistant progress.
+        self._filler = bytearray()
+        self._filler_gain = 1.0
+        self._filler_fade_samples = 0
+        self._filler_stopping = False
         # Samples handed to the speaker since the counter was last reset. The
         # client reports this so a cancelled answer keeps only the heard text.
         self._played_bytes = 0
@@ -298,6 +324,10 @@ class PlaybackBuffer:
             self._paused = False
             self._gain = 1.0
             self._fade_samples = 0
+            self._filler.clear()
+            self._filler_gain = 1.0
+            self._filler_fade_samples = 0
+            self._filler_stopping = False
 
     def reset_played(self) -> None:
         """Start counting the heard audio of one assistant item from zero."""
@@ -319,10 +349,79 @@ class PlaybackBuffer:
             self._gain = 0.0 if self._fade_samples > 0 else 1.0
             self._paused = False
 
+    def _stop_filler_locked(self, fade_ms: float) -> None:
+        if not self._filler:
+            self._filler_stopping = False
+            self._filler_fade_samples = 0
+            return
+        fade = int(self.recv_rate * max(0.0, float(fade_ms)) / 1000)
+        if fade <= 0 or self._playing or self._audio:
+            self._filler.clear()
+            self._filler_stopping = False
+            self._filler_fade_samples = 0
+            self._filler_gain = 1.0
+        else:
+            self._filler_stopping = True
+            self._filler_fade_samples = fade
+            self._filler_gain = 1.0
+
+    def play_filler(self, audio: bytes, volume: float = 1.0) -> None:
+        """Queue a short spoken cue on the low-priority filler track."""
+        if not audio:
+            return
+        pcm = bytes(audio)
+        if len(pcm) % 2:
+            pcm = pcm[:-1]
+        if not pcm:
+            return
+        gain = max(0.0, min(2.0, float(volume)))
+        scaled = self._scale(pcm, gain, gain)
+        with self._lock:
+            if self._paused:
+                return
+            # Local patch (Hippo filler cues): a cue is stale once the answer
+            # has started. If real audio is buffered or has played, accepting
+            # this cue would let it resurface in a streaming gap underneath
+            # the answer. Drop it instead; reset_played() (new response item)
+            # and clear() re-arm cues for the next wait.
+            if self._audio or self._played_bytes > 0:
+                return
+            self._filler = bytearray(scaled)
+            self._filler_gain = 1.0
+            self._filler_fade_samples = 0
+            self._filler_stopping = False
+
+    def stop_filler(self, fade_ms: float = 0.0) -> None:
+        """Fade and drop the filler track; never touches assistant audio."""
+        with self._lock:
+            self._stop_filler_locked(fade_ms)
+
+    def _write_filler(self, outdata: Any, needed: int) -> None:
+        if not self._filler or not needed:
+            return
+        take = min(needed, len(self._filler))
+        if take <= 0:
+            return
+        chunk = bytes(self._filler[:take])
+        if self._filler_stopping and self._filler_fade_samples > 0:
+            start = self._filler_gain
+            end = max(0.0, start - take / self._filler_fade_samples)
+            chunk = self._scale(chunk, start, end)
+            self._filler_gain = end
+            if end <= 0.0:
+                self._filler.clear()
+                self._filler_stopping = False
+                self._filler_fade_samples = 0
+        outdata[:take] = chunk
+        del self._filler[:take]
+
     def append(self, audio: bytes) -> None:
         if not audio:
             return
         with self._lock:
+            # Real assistant audio always wins: drop the cue at once so the two
+            # tracks never talk over each other.
+            self._stop_filler_locked(0.0)
             if self._input_complete and not self._audio:
                 self._playing = False
             self._input_complete = False
@@ -377,10 +476,15 @@ class PlaybackBuffer:
                 ready = len(self._audio) >= self._startup_buffer_bytes
                 if not ready and not (self._input_complete and self._audio):
                     outdata[:] = b"\x00" * needed
+                    if not self._audio:
+                        self._write_filler(outdata, needed)
                     return
                 self._playing = True
             available = min(needed, len(self._audio))
             if available:
+                # No overlap: any leftover filler is dropped once assistant
+                # audio reaches the speaker callback.
+                self._stop_filler_locked(0.0)
                 if self._gain < 1.0:
                     self._write_fade_in(outdata, available)
                 else:
@@ -392,11 +496,18 @@ class PlaybackBuffer:
                 self._playing = False
             if not self._audio and self._input_complete:
                 self._playing = False
+            if available == 0 and not self._audio:
+                self._write_filler(outdata, needed)
 
     @property
     def buffered_bytes(self) -> int:
         with self._lock:
             return len(self._audio)
+
+    @property
+    def filler_buffered_bytes(self) -> int:
+        with self._lock:
+            return len(self._filler)
 
     @property
     def played_ms(self) -> int:
@@ -1495,6 +1606,13 @@ class _PlaybackCommands:
             self._advance()
             self._pending_s += len(audio) / (2 * self._recv_rate)
 
+    def play_filler(self, audio: bytes, volume: float = 1.0) -> None:
+        if audio:
+            self._commands.put_nowait(("play_filler", (bytes(audio), float(volume))))
+
+    def stop_filler(self, fade_ms: float = 0.0) -> None:
+        self._commands.put_nowait(("stop_filler", float(fade_ms)))
+
     def clear(self) -> None:
         self._pending_s = 0.0
         self._clock = time.monotonic()
@@ -1548,6 +1666,11 @@ def _run_audio_worker(
                 playback.pause(audio)
             elif command == "resume":
                 playback.resume(audio)
+            elif command == "play_filler":
+                pcm, volume = audio
+                playback.play_filler(pcm, volume)
+            elif command == "stop_filler":
+                playback.stop_filler(audio)
 
     receiver = Thread(target=receive_playback, daemon=True)
     receiver.start()
@@ -1664,13 +1787,24 @@ async def _run_audio_session(
     event_sink: Callable[[dict[str, Any]], None] | None = None,
     controls: Any = None,
 ) -> None:
-    emit = _make_event_emitter(event_sink)
+    raw_emit = _make_event_emitter(event_sink)
     np = None
-    if emit is not None:
+    if raw_emit is not None:
         try:
             import numpy as np
         except Exception:
-            emit = None
+            raw_emit = None
+    executor = config.tool_executor
+
+    def emit(kind: str, **payload: Any) -> None:
+        if raw_emit is not None:
+            raw_emit(kind, **payload)
+        notifier = getattr(executor, "on_client_event", None)
+        if callable(notifier):
+            try:
+                notifier(kind, **payload)
+            except Exception:
+                logger.exception("A local tool event hook failed")
     muted = Event()
     played_queue: Any = Queue(maxsize=128) if config.cue_enabled else None
     worker = _AudioWorker(config, played_queue) if config.echo_cancellation else None
@@ -1685,6 +1819,13 @@ async def _run_audio_session(
     else:
         playback = worker.playback
         audio_context = worker
+    if executor is not None:
+        playback_setter = getattr(executor, "set_playback", None)
+        if callable(playback_setter):
+            try:
+                playback_setter(playback)
+            except Exception:
+                logger.exception("A local tool playback hook failed")
     renderer = _FriendlyEventRenderer(conversation_only=config.conversation_only)
     progress = PlaybackProgress()
     tool_calls = _ToolCallCoordinator(conn, config, emit=emit)
@@ -1934,6 +2075,12 @@ async def _run_audio_session(
                     muted.set()
                 else:
                     muted.clear()
+                muted_hook = getattr(executor, "on_muted", None)
+                if callable(muted_hook):
+                    try:
+                        muted_hook(bool(payload))
+                    except Exception:
+                        logger.exception("A local tool mute hook failed")
             elif action == "set_turn_origin":
                 setter = getattr(getattr(config, "tool_executor", None), "set_turn_origin", None)
                 if callable(setter):

@@ -228,9 +228,21 @@ class FakeDocTool:
     input_schema = {"type": "object", "properties": {"format": {"type": "string"}}}
 
 
+class FakeWebTool:
+    server = "web_search"
+    name = "web_search"
+    description = "Search the web for information. Returns a list of result snippets."
+    input_schema = {"type": "object", "properties": {"query": {"type": "string"}}}
+
+
 class FakeManager:
     async def list_tools(self):
         return [FakeTool(), FakeFsTool(), FakeDocTool()]
+
+
+class FakeWebManager:
+    async def list_tools(self):
+        return [FakeWebTool()]
 
 
 def test_tool_search_understands_hinglish() -> None:
@@ -278,6 +290,20 @@ def test_tool_search_understands_hinglish() -> None:
     store.close()
 
 
+def test_tool_search_finds_web_for_general_question() -> None:
+    from orchestrator.session_store import SessionStore
+    from orchestrator.tool_link import ToolCatalogue
+
+    store = SessionStore(TEMP_DIR / "sessions_web.db")
+    catalogue = ToolCatalogue(store, manager=FakeWebManager(), use_config_servers=False)
+    asyncio.run(catalogue.refresh())
+    found = catalogue.search("best place to eat dosa in Hyderabad", None)
+    ok(found["ok"], "search runs")
+    names = [item["name"] for item in found.get("results", [])]
+    ok("web_search" in names, "a general question still finds web_search")
+    store.close()
+
+
 # ---------------------------------------------------------------------------
 # Server protocol
 # ---------------------------------------------------------------------------
@@ -317,6 +343,7 @@ def main() -> None:
         test_profile()
         test_suggestions()
         test_tool_search_understands_hinglish()
+        test_tool_search_finds_web_for_general_question()
         test_server_protocol()
     finally:
         shutil.rmtree(TEMP_DIR, ignore_errors=True)

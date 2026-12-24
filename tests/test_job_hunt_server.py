@@ -257,7 +257,9 @@ def test_search_leads_read_search_results() -> None:
 def test_internal_runner_tool_is_not_in_the_voice_catalogue() -> None:
     import orchestrator.voice_tools as voice
 
-    names = [tool["name"] for tool in voice.TOOLS]
+    # The model only sees the mcplink gateway (voice.TOOLS); the full
+    # internal catalogue lives in voice.ALL_TOOLS.
+    names = [tool["name"] for tool in voice.ALL_TOOLS]
     assert "job_search_run" not in names
     for name in ("job_search_start", "job_resume_load", "job_export_excel"):
         assert name in names, name

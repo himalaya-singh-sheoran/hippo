@@ -414,18 +414,23 @@ class McpClientManager:
         return list(self._servers.values())
 
     async def start(self) -> dict[str, str]:
-        """Start every server. Returns one status line per server."""
+        """Start every server concurrently (bounded) and return one status per server."""
         status: dict[str, str] = {}
-        for server in self._servers.values():
-            try:
-                await server.start()
-                status[server.name] = "ok"
-                self._server_errors.pop(server.name, None)
-            except (McpError, OSError) as exc:
-                logger.warning("Could not start MCP server %s: %s", server.name, exc)
-                status[server.name] = _one_line(exc)
-                detail = getattr(server, "_last_error_line", lambda: "")()
-                self._server_errors[server.name] = detail or _one_line(exc)
+        sem = asyncio.Semaphore(6)
+
+        async def _boot(server: McpServer) -> None:
+            async with sem:
+                try:
+                    await server.start()
+                    status[server.name] = "ok"
+                    self._server_errors.pop(server.name, None)
+                except (McpError, OSError) as exc:
+                    logger.warning("Could not start MCP server %s: %s", server.name, exc)
+                    status[server.name] = _one_line(exc)
+                    detail = getattr(server, "_last_error_line", lambda: "")()
+                    self._server_errors[server.name] = detail or _one_line(exc)
+
+        await asyncio.gather(*(_boot(server) for server in self._servers.values()))
         await self.refresh_tools()
         return status
 

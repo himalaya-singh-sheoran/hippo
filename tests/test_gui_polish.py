@@ -142,10 +142,60 @@ def test_search_and_settings_shortcuts() -> None:
         backend.store.close()
 
 
+def test_tools_loop_serves_refresh_and_restart() -> None:
+    """The Tools page loop keeps running after start, so Refresh and server
+    toggles finish instead of hanging until the timeout."""
+    import time
+
+    class FakeCatalogue:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def start(self):
+            self.calls.append("start")
+            return {}
+
+        async def refresh(self):
+            self.calls.append("refresh")
+            return []
+
+        async def restart(self):
+            self.calls.append("restart")
+            return {}
+
+        async def close(self):
+            self.calls.append("close")
+
+        def list_effective(self, session_id):
+            return []
+
+        def server_statuses(self):
+            return []
+
+    backend = _backend("toolsloop")
+    fake = FakeCatalogue()
+    backend._catalogue = fake
+    try:
+        backend.start_tools_async()
+        deadline = time.monotonic() + 5.0
+        while not backend.tools_ready() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert backend.tools_ready(), "tools thread did not become ready"
+        snapshot = backend.refresh_tools()
+        assert snapshot.get("ready"), snapshot
+        snapshot = backend.restart_tools()
+        assert snapshot.get("ready"), snapshot
+        assert "refresh" in fake.calls and "restart" in fake.calls, fake.calls
+    finally:
+        backend.close()
+    assert "close" in fake.calls, fake.calls
+
+
 def main() -> None:
     test_about_shortcuts_cheatsheet()
     test_send_icon_follows_state()
     test_search_and_settings_shortcuts()
+    test_tools_loop_serves_refresh_and_restart()
     print("test_gui_polish.py: all checks passed")
 
 

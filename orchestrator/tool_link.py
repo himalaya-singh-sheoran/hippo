@@ -19,7 +19,7 @@ from typing import Any
 
 import yaml
 
-from orchestrator import hinglish, macros, subagent, tool_settings
+from orchestrator import macros, subagent, tool_search, tool_settings
 from orchestrator.guardrails import screen_tool_output
 from orchestrator.mcp_client import McpClientManager, McpError
 from orchestrator.session_store import SessionStore
@@ -68,12 +68,13 @@ SERVER_CATEGORIES = {
     "sandbox": "sandbox",
     "vault": "vault",
     "macros": "macros",
+    "skills": "skills",
 }
 
 TOOL_LINK_DESCRIPTION = (
-    "List, find, inspect, or call an enabled Hippo tool. Search before calling "
-    "an unfamiliar tool. Use action 'call' with the exact tool name and its "
-    "arguments object."
+    "Find or call an enabled Hippo tool. If a request needs fresh information "
+    "or an action, search for a useful tool first, then call it with action "
+    "'call', its exact name, and an arguments object."
 )
 
 TOOL_LINK_PARAMETERS: dict[str, Any] = {
@@ -92,35 +93,6 @@ TOOL_LINK_PARAMETERS: dict[str, Any] = {
 }
 
 logger = logging.getLogger(__name__)
-
-# Small curated synonyms so a natural capability word finds the right tools.
-# Keys are lower-case query words; values are tool names, servers or categories.
-SEARCH_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "document": ("doc_build", "doc_extract", "documents"),
-    "doc": ("doc_build", "doc_extract", "documents"),
-    "file": (
-        "fs_list_directory",
-        "fs_read_file",
-        "fs_search_files",
-        "fs_open_file",
-        "fs_create_file",
-        "fs_append_file",
-        "filesystem",
-    ),
-    "folder": ("fs_list_directory", "fs_search_files", "filesystem"),
-    "directory": ("fs_list_directory", "filesystem"),
-    "mail": ("send_email", "email_draft", "email"),
-    "message": ("send_email", "email_draft", "email"),
-    "screen": ("screen_ocr", "browser_screenshot"),
-    "ocr": ("screen_ocr",),
-    "spend": ("expense_add", "expense_list", "expense_summary", "expenses"),
-    "spending": ("expense_add", "expense_list", "expense_summary", "expenses"),
-    "expense": ("expenses",),
-    "note": ("kb_search", "kg_build", "knowledge"),
-    "notes": ("kb_search", "kg_build", "knowledge"),
-    "spreadsheet": ("job_export_excel", "doc_build"),
-    "resume": ("job_resume_load", "job_profile_read"),
-}
 
 
 def _record_search_miss(query: str) -> None:
@@ -194,6 +166,12 @@ def _category_for(server: str, name: str) -> str:
         return "sandbox"
     if name.startswith("vault_"):
         return "vault"
+    if name.startswith("skill_"):
+        return "skills"
+    if name.startswith("macro_"):
+        return "macros"
+    if name == "doc_build":
+        return "documents"
     return "general"
 
 
@@ -362,7 +340,7 @@ class ToolCatalogue:
                 {
                     "name": server.name,
                     "running": running,
-                    "status": "ok" if running else str(configured_state),
+                    "status": "running" if running else str(configured_state),
                     "tool_count": tool_counts.get(server.name, 0),
                     "enabled": server.name in configured_names,
                     # Healthy servers show a clean status line — raw stderr,
@@ -478,58 +456,14 @@ class ToolCatalogue:
         }
 
     def search(self, query: str, session_id: str | None, limit: Any = None) -> dict[str, Any]:
-        # Hinglish first: "kharcha dikhao" must find the expense tools. The
-        # normalizer never rewrites plain English (see orchestrator/hinglish.py).
         try:
-            text = " ".join(hinglish.normalize_text(str(query or "")).lower().split())
-        except Exception:  # a lexicon problem must never break search
-            logger.exception("Hinglish normalization failed in tool search")
-            text = " ".join(str(query or "").lower().split())
+            top = int(limit or 4)
+        except (TypeError, ValueError):
+            top = 4
+        top = max(1, min(6, top))
+        text, scored = tool_search.rank_tools(query, self._enabled_entries(session_id))
         if not text:
             return {"ok": False, "error": "Tell me what capability to search for."}
-        try:
-            top = int(limit or 3)
-        except (TypeError, ValueError):
-            top = 3
-        top = max(1, min(5, top))
-        tokens = [token for token in text.split() if len(token) > 1]
-        synonym_targets: list[str] = []
-        for token in tokens or [text]:
-            for target in SEARCH_SYNONYMS.get(token, ()):
-                if target not in synonym_targets:
-                    synonym_targets.append(target)
-        scored: list[tuple[int, dict[str, Any]]] = []
-        for entry in self._enabled_entries(session_id):
-            name = entry["name"].lower()
-            desc = entry["description"].lower()
-            keywords = entry["keywords"].lower()
-            category = entry["category"].lower()
-            score = 0
-            if name == text or name.replace("_", " ") == text:
-                score += 100
-            if text in name:
-                score += 30
-            if name.startswith(text):
-                score += 15
-            for token in tokens or [text]:
-                if token in name:
-                    score += 20
-                if token in keywords:
-                    score += 8
-                if token in desc:
-                    score += 4
-                if token in category:
-                    score += 3
-            for target in synonym_targets:
-                if target == name:
-                    score += 28
-                elif target in name:
-                    score += 16
-                elif target in category or target == entry["server"] or target in keywords:
-                    score += 6
-            if score > 0:
-                scored.append((score, entry))
-        scored.sort(key=lambda pair: (-pair[0], pair[1]["name"]))
         results = [
             {**self._summary(entry), "call_schema": {"name": entry["name"], "parameters": entry["input_schema"]}}
             for _score, entry in scored[:top]

@@ -69,6 +69,7 @@ from hippo_gui.widgets import (
     ChatInner,
     ClickableFrame,
     CodeHighlighter,
+    ElidedLabel,
     FlowLayout,
     IconButton,
     MascotWidget,
@@ -84,7 +85,12 @@ from hippo_gui.widgets import (
     icon_label,
     set_label_icon,
 )
-from hippo_gui.progress import EngineStepTracker, StepStack, friendly_tool_name, pretty_json
+from hippo_gui.progress import (
+    ActivityTraceWidget,
+    EngineStepTracker,
+    friendly_tool_name,
+    pretty_json,
+)
 from orchestrator.voice_tools import DENIED_APPROVAL_RESULTS
 
 logger = logging.getLogger(__name__)
@@ -94,6 +100,7 @@ VERSION = "v1.4.0"
 PIPE_DISPLAY = {
     "whisper-tiny.en": "Whisper-tiny",
     "parakeet-tdt": "Parakeet TDT",
+    "parakeet-tdt-0.6b-v3-int8": "Parakeet TDT 0.6B",
     "llama3.2:3b": "Llama 3.2 (3B)",
     "local-qwen35-4b": "Qwen 3.5 4B",
     "piper-en-low": "Piper (en-low)",
@@ -311,6 +318,10 @@ class MainWindow(QMainWindow):
         self._stream_label: QLabel | None = None
         self._stream_items: list[dict[str, Any]] = []
         self._stream_signature: list[tuple[str, str]] | None = None
+        self._active_trace: ActivityTraceWidget | None = None
+        self._active_tracker: EngineStepTracker | None = None
+        self._trace_turn_closed = True
+        self._trace_turn_complete = True
         self._follow_chat = True
         self._programmatic_scroll = False
         self._chat_scroll_positions: dict[str, int] = {}
@@ -665,13 +676,16 @@ class MainWindow(QMainWindow):
         self.pb_wave = MiniWave(self.pipeline_box, theme=self.theme)
         pb_head.addWidget(self.pb_wave, 0, Qt.AlignmentFlag.AlignVCenter)
         pb_layout.addLayout(pb_head)
-        self.pb_line1 = QLabel("—", self.pipeline_box)
+        self.pb_line1 = ElidedLabel("—", self.pipeline_box)
         self.pb_line1.setObjectName("pbLine1")
-        self.pb_line2 = QLabel("—", self.pipeline_box)
-        self.pb_line2.setObjectName("pbLine2")
+        self.pb_line2 = ElidedLabel("—", self.pipeline_box)
+        self.pb_line2.setObjectName("pbLine1")
+        self.pb_line3 = ElidedLabel("—", self.pipeline_box)
+        self.pb_line3.setObjectName("pbLine2")
         pb_layout.addWidget(self.pb_line1)
         pb_layout.addWidget(self.pb_line2)
-        self.pb_rows = {"stt": self.pb_line1, "llm": self.pb_line1, "tts": self.pb_line2}
+        pb_layout.addWidget(self.pb_line3)
+        self.pb_rows = {"stt": self.pb_line1, "llm": self.pb_line2, "tts": self.pb_line3}
         pipe_wrap_layout.addWidget(self.pipeline_box)
         footer_layout.addWidget(pipe_wrap)
         sidebar_layout.addWidget(footer)
@@ -780,7 +794,6 @@ class MainWindow(QMainWindow):
         tb_right_layout.addSpacing(4)
         tb_right_layout.addWidget(self.settings_btn)
         tb_right_layout.addWidget(self.theme_btn)
-        tb_right_layout.addWidget(self.theme_btn)
         self.new_tab_btn = IconButton(
             "plus",
             size=28,
@@ -872,17 +885,7 @@ class MainWindow(QMainWindow):
         self.empty_title.setObjectName("welcomeTitle")
         self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         welcome.addWidget(self.empty_title, 0, Qt.AlignmentFlag.AlignHCenter)
-        welcome.addSpacing(8)
-        self.empty_text = QLabel(
-            "Speak naturally or type below — everything runs privately on your local hardware.",
-            self.empty_content,
-        )
-        self.empty_text.setObjectName("welcomeSub")
-        self.empty_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_text.setWordWrap(True)
-        self.empty_text.setMaximumWidth(460)
-        welcome.addWidget(self.empty_text, 0, Qt.AlignmentFlag.AlignHCenter)
-        welcome.addSpacing(26)
+        welcome.addSpacing(22)
         self._welcome_icons: list[tuple[QLabel, str, str, int]] = list(
             getattr(self, "_welcome_icons", [])
         )
@@ -960,7 +963,7 @@ class MainWindow(QMainWindow):
         self.chat_inner = ChatInner()
         self.chat_inner.setObjectName("chatInner")
         self.chat_layout = QVBoxLayout(self.chat_inner)
-        self.chat_layout.setContentsMargins(24, 24, 24, 18)
+        self.chat_layout.setContentsMargins(24, 24, 24, 48)
         self.chat_layout.setSpacing(20)
         self.chat_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.chat_scroll.setWidget(self.chat_inner)
@@ -1129,28 +1132,6 @@ class MainWindow(QMainWindow):
         zone_layout.addLayout(zone_wrap)
 
         column_layout.addWidget(self.input_zone)
-
-        # ---- live progress overlay (not part of chat_layout) -----------
-        self.steps_host = QFrame(self.chat_column)
-        self.steps_host.setObjectName("stepsHost")
-        steps_host_layout = QVBoxLayout(self.steps_host)
-        steps_host_layout.setContentsMargins(0, 0, 0, 0)
-        steps_host_layout.setSpacing(0)
-        steps_host_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self._step_stack = StepStack(
-            self.steps_host,
-            theme=self.theme,
-            auto_expand_while_running=False,
-            show_completed=True,
-            collapse_when_done=True,
-            summary_delay_s=0.9,
-        )
-        self._step_stack.setObjectName("stepStack")
-        steps_host_layout.addWidget(self._step_stack, 0, Qt.AlignmentFlag.AlignLeft)
-        self._step_tracker = EngineStepTracker(self._step_stack)
-        self._step_stack.content_changed.connect(self._on_steps_content_changed)
-        self.steps_host.hide()
-        self._steps_visible = False
 
         # File drops work anywhere in the window (chat, composer, sidebar).
         self.setAcceptDrops(True)
@@ -1537,9 +1518,9 @@ class MainWindow(QMainWindow):
             margins.left() == side
             and margins.right() == side
             and margins.top() == 24
-            and margins.bottom() == 18
+            and margins.bottom() == 48
         ):
-            layout.setContentsMargins(side, 24, side, 18)
+            layout.setContentsMargins(side, 24, side, 48)
         inner = getattr(self, "chat_inner", None)
         if isinstance(inner, ChatInner):
             inner.set_fit_width(width)
@@ -1558,7 +1539,6 @@ class MainWindow(QMainWindow):
                 self.grip.raise_()
                 if self.toast_manager.toasts:
                     self.toast_manager._reposition()
-                self._position_steps_host()
             except RuntimeError:
                 pass
 
@@ -1590,11 +1570,6 @@ class MainWindow(QMainWindow):
         ):
             self._update_chat_column_margins()
             self._position_jump_btn()
-        if (
-            event.type() == QEvent.Type.Resize
-            and watched is getattr(self, "chat_column", None)
-        ):
-            self._position_steps_host()
         if watched is self.titlebar:
             et = event.type()
             if et == QEvent.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
@@ -1737,22 +1712,21 @@ class MainWindow(QMainWindow):
     def _add_session_row(self, session: dict[str, Any]) -> None:
         sid = str(session.get("id") or "")
         active = sid == self.active_session_id
-        title = str(session.get("title") or "New session")
+        title = str(session.get("title") or "New chat")
         favorite = bool(session.get("favorite"))
         item = ClickableFrame(self.session_inner)
         item.setObjectName("sessionItem")
         item.setProperty("active", "true" if active else "false")
         item.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         row = QHBoxLayout(item)
-        row.setContentsMargins(10, 7, 6, 7)
+        row.setContentsMargins(10, 8, 8, 8)
         row.setSpacing(8)
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
         text_col.setSpacing(2)
-        title_label = QLabel(item)
+        title_label = ElidedLabel(title, item)
         title_label.setObjectName("sTitle")
         title_label.setToolTip(title)
-        title_label.setText(_elide(title, title_label.fontMetrics(), 178))
         snippet = str(session.get("snippet") or "").strip()
         preview = str(session.get("preview") or "").strip()
         updated = _relative_time(session.get("updated_at") or session.get("created_at"))
@@ -1764,11 +1738,10 @@ class MainWindow(QMainWindow):
             meta = " ".join(preview.split())
         else:
             meta = updated
-        meta_label = QLabel(item)
+        meta_label = ElidedLabel(meta, item)
         meta_label.setObjectName("sMeta")
         if snippet or preview:
             meta_label.setToolTip(snippet or preview)
-        meta_label.setText(meta)
         title_row = QHBoxLayout()
         title_row.setContentsMargins(0, 0, 0, 0)
         title_row.setSpacing(4)
@@ -1816,7 +1789,7 @@ class MainWindow(QMainWindow):
         for session in ordered:
             sid = str(session.get("id") or "")
             active = sid == self.active_session_id
-            title = str(session.get("title") or "New session")
+            title = str(session.get("title") or "New chat")
             container = QFrame(self.tabs_inner)
             container.setObjectName("tabPill")
             container.setProperty("active", "true" if active else "false")
@@ -1917,7 +1890,7 @@ class MainWindow(QMainWindow):
         if self._restarting:
             return
         try:
-            session = self.backend.create_session("New session")
+            session = self.backend.create_session("New chat")
         except Exception as exc:  # noqa: BLE001
             self.show_toast(str(exc), "err")
             return
@@ -2708,6 +2681,7 @@ class MainWindow(QMainWindow):
                 continue
             try:
                 self.chat_layout.removeWidget(card)
+                card.hide()
                 card.setParent(None)
             except RuntimeError:
                 pass
@@ -2734,6 +2708,7 @@ class MainWindow(QMainWindow):
             if card is not None:
                 try:
                     card.stop_timer()
+                    card.hide()
                     card.setParent(None)
                     card.deleteLater()
                 except RuntimeError:
@@ -2888,15 +2863,13 @@ class MainWindow(QMainWindow):
         except RuntimeError:
             previous_follow, previous_value = True, 0
         self._detach_approval_cards()
+        trace = self._detach_active_trace()
         self._update_chat_column_margins()
         clear_layout(self.chat_layout)
         session = self._active_session()
-        title = str(session.get("title") or "New session")
+        title = str(session.get("title") or "New chat")
         approval_cards = self._active_approval_cards()
         if not self._messages and not approval_cards:
-            self.empty_text.setText(
-                "Speak naturally or type below — 100% local on your machine."
-            )
             self.empty_title.setToolTip(f"Current chat: {_elide_chars(title, 80)}")
             self.chat_stack.setCurrentWidget(self.empty_page)
             self.chat_layout.addStretch(1)
@@ -2904,12 +2877,26 @@ class MainWindow(QMainWindow):
             self._update_jump_btn()
             return
         self.chat_stack.setCurrentWidget(self.chat_scroll)
+        last_assistant_widget: QWidget | None = None
         for msg in self._messages:
             widget = self._make_message_widget(msg)
             if widget is not None:
                 self.chat_layout.addWidget(widget)
+                if str(msg.get("role") or "").lower() == "assistant":
+                    last_assistant_widget = widget
         for card in approval_cards:
             self.chat_layout.addWidget(card)
+        if trace is not None and trace.has_content:
+            if (
+                self._trace_turn_complete
+                and last_assistant_widget is not None
+                and self.chat_layout.indexOf(last_assistant_widget) >= 0
+            ):
+                index = self.chat_layout.indexOf(last_assistant_widget)
+                self.chat_layout.insertWidget(index, trace, 0, Qt.AlignmentFlag.AlignLeft)
+            else:
+                self.chat_layout.addWidget(trace, 0, Qt.AlignmentFlag.AlignLeft)
+            trace.show()
         self.chat_layout.addStretch(1)
         if restore_scroll:
             saved = self._chat_scroll_positions.get(self.active_session_id)
@@ -3215,7 +3202,15 @@ class MainWindow(QMainWindow):
             )
             copy_btn.hide()
             row._hover_btn = copy_btn  # type: ignore[attr-defined]
-            header.addWidget(copy_btn)
+            # Keep a reserved 22px slot so showing the copy button on hover
+            # never changes the header height or moves the message text.
+            copy_slot = QWidget(col)
+            copy_slot.setFixedSize(22, 22)
+            slot_layout = QVBoxLayout(copy_slot)
+            slot_layout.setContentsMargins(0, 0, 0, 0)
+            slot_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            slot_layout.addWidget(copy_btn)
+            header.addWidget(copy_slot, 0, Qt.AlignmentFlag.AlignVCenter)
         col_layout.addLayout(header)
         body_wrap = QWidget(col)
         body_layout = QVBoxLayout(body_wrap)
@@ -3468,10 +3463,16 @@ class MainWindow(QMainWindow):
                     btn.set_theme(self.theme)
                 except RuntimeError:
                     pass
-            try:
-                self._step_stack.set_theme(self.theme)
-            except RuntimeError:
-                pass
+            for trace_widget in self.findChildren(ActivityTraceWidget):
+                try:
+                    trace_widget.set_theme(self.theme)
+                except RuntimeError:
+                    pass
+            if self._active_trace is not None:
+                try:
+                    self._active_trace.set_theme(self.theme)
+                except RuntimeError:
+                    pass
             for entry in self._approvals.values():
                 card = entry.get("widget")
                 if card is not None:
@@ -3595,7 +3596,6 @@ class MainWindow(QMainWindow):
             self._update_title_status(
                 self._engine_status_text, self._engine_status_kind
             )
-            self._position_steps_host()
 
     def _toggle_theme(self) -> None:
         new_theme = "light" if self.theme == "dark" else "dark"
@@ -3806,6 +3806,7 @@ class MainWindow(QMainWindow):
         self._stream_body = body_layout
         if self._response_session_id is None:
             self._response_session_id = self.active_session_id
+        self._ensure_active_trace_in_layout()
         self._append_chat_widget(row)
 
     def _request_stream_render(self) -> None:
@@ -3928,6 +3929,7 @@ class MainWindow(QMainWindow):
                         self._update_jump_btn()
                         return
                 self.chat_stack.setCurrentWidget(self.chat_scroll)
+                self._ensure_active_trace_in_layout()
                 widget = self._make_assistant_widget(final_text, "Just now")
                 self._append_chat_widget(widget)
                 self._scroll_to_bottom()
@@ -3976,6 +3978,7 @@ class MainWindow(QMainWindow):
             if widget is not None:
                 self._append_chat_widget(widget)
             if role == "user":
+                self._position_active_trace_end()
                 self._scroll_to_bottom(force=True)
             return
         self._render_chat()
@@ -3991,7 +3994,7 @@ class MainWindow(QMainWindow):
             return
         kind = str(event.get("type") or "")
         try:
-            self._step_tracker.handle(event)
+            self._handle_trace_event(kind, event)
         except Exception:  # noqa: BLE001 - progress UI must never break the turn
             logger.debug("Step tracker failed on %s", kind, exc_info=True)
         if kind == "status":
@@ -4549,11 +4552,13 @@ class MainWindow(QMainWindow):
                 tips.append(f"Cue: {cue.get('device')}")
         else:
             cue_text = "Off"
-        self.pb_line1.setText(f"{names['stt']} · {names['llm']}")
-        self.pb_line2.setText(f"TTS: {names['tts']} · Cue {cue_text}")
+        self.pb_line1.setText(f"STT: {names['stt']}")
+        self.pb_line2.setText(f"LLM: {names['llm']}")
+        self.pb_line3.setText(f"TTS: {names['tts']} · Cue {cue_text}")
         tip = " · ".join(tips)
         self.pb_line1.setToolTip(tip)
         self.pb_line2.setToolTip(tip)
+        self.pb_line3.setToolTip(tip)
 
     def _on_pipeline_preview(self, state: dict[str, Any]) -> None:
         if isinstance(state, dict):
@@ -4781,12 +4786,9 @@ class MainWindow(QMainWindow):
                 "Hide sidebar" if self._sidebar_open else "Show sidebar"
             )
             self._update_title_crumb()
-            self.backend.set_gui_setting(
-                "sidebar_open", "1" if self._sidebar_open else "0"
-            )
+            self.backend.set_gui_setting("sidebar_open", bool(self._sidebar_open))
         except Exception as exc:  # noqa: BLE001
             logger.debug("Could not toggle sidebar: %s", exc)
-        self._position_steps_host()
         QTimer.singleShot(0, self._update_tab_scroll_buttons)
 
     def _update_search_clear(self) -> None:
@@ -4854,63 +4856,164 @@ class MainWindow(QMainWindow):
         self._pending_send = False
         self._update_composer_state()
 
-    def _on_steps_content_changed(self, visible: bool) -> None:
-        self._steps_visible = bool(visible)
+    # ==================================================================
+    # Per-turn activity trace
+    # ==================================================================
+    def _start_trace(self) -> ActivityTraceWidget:
+        trace = ActivityTraceWidget(
+            theme=self.theme,
+            auto_expand_while_running=False,
+            show_completed=True,
+            collapse_when_done=True,
+            summary_delay_s=0.9,
+            defer_collapse=True,
+        )
+        trace.content_changed.connect(
+            lambda visible, t=trace: self._on_trace_content(t, visible)
+        )
+        tracker = EngineStepTracker(trace)
+        self._active_trace = trace
+        self._active_tracker = tracker
+        self._trace_turn_closed = False
+        self._trace_turn_complete = False
+        return trace
+
+    def _finish_active_trace(self, *, cancel: bool = False) -> None:
+        trace = self._active_trace
+        tracker = self._active_tracker
+        if tracker is not None and cancel:
+            try:
+                tracker.abort_open()
+            except RuntimeError:
+                pass
+        if trace is not None and not self._trace_turn_closed:
+            try:
+                trace.complete_turn()
+            except RuntimeError:
+                pass
+        self._trace_turn_closed = True
+        self._trace_turn_complete = True
+
+    def _handle_trace_event(self, kind: str, event: dict[str, Any]) -> None:
+        if kind == "speech_started":
+            self._finish_active_trace(cancel=True)
+            self._start_trace()
+        elif kind == "response_started":
+            if self._active_trace is None or self._trace_turn_closed:
+                self._start_trace()
+        elif kind in {"speech_stopped", "user_transcript"}:
+            if self._active_trace is None or self._trace_turn_closed:
+                self._start_trace()
+        if self._active_tracker is not None:
+            self._active_tracker.handle(event)
+        trace = self._active_trace
+        if trace is None:
+            return
+        if kind == "response_done":
+            awaiting = bool(
+                self._active_tracker is not None
+                and getattr(self._active_tracker, "awaiting_followup", False)
+            )
+            if awaiting:
+                # A tool round ended; the model will continue in the same turn.
+                return
+            if self._order_has_steps(trace):
+                trace.complete_turn()
+            self._trace_turn_complete = True
+            self._trace_turn_closed = True
+
+    @staticmethod
+    def _order_has_steps(trace: ActivityTraceWidget) -> bool:
+        return bool(getattr(trace, "_order", None))
+
+    def _trace_take(self, trace: ActivityTraceWidget) -> None:
+        layout = getattr(self, "chat_layout", None)
+        if layout is None:
+            return
         try:
-            if visible:
-                self._step_stack.show()
-                self.steps_host.show()
-                self.steps_host.raise_()
-                self._position_steps_host()
-            else:
-                self.steps_host.hide()
+            index = layout.indexOf(trace)
+            if index >= 0:
+                layout.takeAt(index)
         except RuntimeError:
             pass
 
-    def _position_steps_host(self) -> None:
-        host = getattr(self, "steps_host", None)
-        stack = getattr(self, "_step_stack", None)
-        column = getattr(self, "chat_column", None)
-        if host is None or stack is None or column is None:
-            return
-        if not getattr(self, "_steps_visible", False):
+    def _insert_trace_before_stretch(self, trace: ActivityTraceWidget) -> None:
+        layout = getattr(self, "chat_layout", None)
+        if layout is None:
             return
         try:
-            width = min(680, max(280, column.width() - 56))
-            host.setFixedWidth(width)
-            layout = host.layout()
-            if layout is not None:
-                layout.activate()
-            stack.setMaximumHeight(max(80, int(column.height() * 0.42)))
-            stack.adjustSize()
-            host.adjustSize()
-            height = host.sizeHint().height()
-            zone = getattr(self, "input_zone", None)
-            bottom = (
-                zone.height() + 12
-                if zone is not None and zone.isVisible()
-                else 16
-            )
-            x = max(12, (column.width() - width) // 2)
-            y = max(12, column.height() - bottom - height)
-            host.move(x, y)
+            self._trace_take(trace)
+            count = layout.count()
+            insert_at = count
+            if count:
+                last = layout.itemAt(count - 1)
+                if last is not None and last.spacerItem() is not None:
+                    insert_at = count - 1
+            layout.insertWidget(insert_at, trace, 0, Qt.AlignmentFlag.AlignLeft)
+            trace.show()
         except RuntimeError:
             pass
+
+    def _position_active_trace_end(self) -> None:
+        trace = self._active_trace
+        if trace is None or self._trace_turn_closed or not trace.has_content:
+            return
+        try:
+            self._insert_trace_before_stretch(trace)
+        except RuntimeError:
+            pass
+
+    def _ensure_active_trace_in_layout(self) -> None:
+        trace = self._active_trace
+        if trace is None or not trace.has_content:
+            return
+        layout = getattr(self, "chat_layout", None)
+        if layout is None:
+            return
+        try:
+            if layout.indexOf(trace) < 0:
+                self._insert_trace_before_stretch(trace)
+            else:
+                trace.show()
+        except RuntimeError:
+            pass
+
+    def _on_trace_content(self, trace: ActivityTraceWidget, visible: bool) -> None:
+        if trace is not self._active_trace or not visible:
+            return
+        try:
+            self._ensure_active_trace_in_layout()
+            self._scroll_to_bottom()
+        except RuntimeError:
+            pass
+
+    def _detach_active_trace(self) -> ActivityTraceWidget | None:
+        trace = getattr(self, "_active_trace", None)
+        if trace is None:
+            return None
+        try:
+            self._trace_take(trace)
+            trace.hide()
+            trace.setParent(None)
+        except RuntimeError:
+            pass
+        return trace
 
     def _reset_steps(self) -> None:
-        tracker = getattr(self, "_step_tracker", None)
-        if tracker is not None:
+        trace = getattr(self, "_active_trace", None)
+        if trace is not None:
             try:
-                tracker.reset()
+                self._trace_take(trace)
+                trace.hide()
+                trace.setParent(None)
+                trace.deleteLater()
             except RuntimeError:
                 pass
+        self._active_trace = None
+        self._active_tracker = None
+        self._trace_turn_closed = True
+        self._trace_turn_complete = True
         self._steps_visible = False
-        host = getattr(self, "steps_host", None)
-        if host is not None:
-            try:
-                host.hide()
-            except RuntimeError:
-                pass
 
     @staticmethod
     def _file_icon_name(name: str) -> str:

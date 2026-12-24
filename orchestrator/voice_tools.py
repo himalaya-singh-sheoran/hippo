@@ -27,6 +27,7 @@ import inspect
 import json
 import logging
 import re
+import sqlite3
 import sys
 import time
 import uuid
@@ -42,10 +43,13 @@ import yaml
 from orchestrator import (
     assistant,
     context_manager,
+    ext_store,
+    filler_audio,
     macros,
     preferences,
     skills,
     sub_agents,
+    tool_search,
     tool_settings,
     workspace,
 )
@@ -160,6 +164,9 @@ def _flat_tool(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+TOOL_SERVERS: dict[str, str] = {}
+
+
 def _catalogue() -> list[dict[str, Any]]:
     """Read the schemas from the server implementations so they cannot drift."""
     from mcp_servers.assistant_server import TOOLS as ASSISTANT_TOOLS
@@ -174,44 +181,41 @@ def _catalogue() -> list[dict[str, Any]]:
     from mcp_servers.knowledge_server import TOOLS as KNOWLEDGE_TOOLS
     from mcp_servers.sandbox_server import TOOLS as SANDBOX_TOOLS
     from mcp_servers.skills_server import TOOLS as SKILLS_TOOLS
+    from mcp_servers.macros_server import TOOLS as MACROS_TOOLS
     from mcp_servers.vault_server import TOOLS as VAULT_TOOLS
     from mcp_servers.web_search_server import TOOLS as WEB_TOOLS
     from mcp_servers.browser_server import TOOLS as BROWSER_TOOLS
     from mcp_servers.windows_app_server import TOOLS as APP_TOOLS
 
-    tools = [_flat_tool(spec) for spec in FILESYSTEM_TOOLS]
-    tools.extend(_flat_tool(spec) for spec in WEB_TOOLS)
-    tools.extend(_flat_tool(spec) for spec in BROWSER_TOOLS)
-    tools.extend(_flat_tool(spec) for spec in APP_TOOLS)
-    tools.extend(
-        _flat_tool(spec)
-        for spec in JOBS_TOOLS
-        if str(spec.get("name") or "") not in INTERNAL_TOOLS
+    servers = (
+        ("filesystem", FILESYSTEM_TOOLS),
+        ("web_search", WEB_TOOLS),
+        ("browser", BROWSER_TOOLS),
+        ("windows_apps", APP_TOOLS),
+        ("jobs", JOBS_TOOLS),
+        ("email", EMAIL_TOOLS),
+        ("job_hunt", JOB_HUNT_TOOLS),
+        ("knowledge", KNOWLEDGE_TOOLS),
+        ("expenses", EXPENSES_TOOLS),
+        ("assistant", ASSISTANT_TOOLS),
+        ("documents", DOCUMENTS_TOOLS),
+        ("clipboard", CLIPBOARD_TOOLS),
+        ("git", GIT_TOOLS),
+        ("sandbox", SANDBOX_TOOLS),
+        ("vault", VAULT_TOOLS),
+        ("skills", SKILLS_TOOLS),
+        ("macros", MACROS_TOOLS),
     )
-    tools.extend(
-        _flat_tool(spec)
-        for spec in EMAIL_TOOLS
-        if str(spec.get("name") or "") not in INTERNAL_TOOLS
-    )
-    tools.extend(
-        _flat_tool(spec)
-        for spec in JOB_HUNT_TOOLS
-        if str(spec.get("name") or "") not in INTERNAL_TOOLS
-    )
-    tools.extend(
-        _flat_tool(spec)
-        for spec in KNOWLEDGE_TOOLS
-        if str(spec.get("name") or "") not in INTERNAL_TOOLS
-    )
-    tools.extend(_flat_tool(spec) for spec in EXPENSES_TOOLS)
-    tools.extend(_flat_tool(spec) for spec in ASSISTANT_TOOLS)
-    tools.extend(_flat_tool(spec) for spec in DOCUMENTS_TOOLS)
-    tools.extend(_flat_tool(spec) for spec in CLIPBOARD_TOOLS)
-    tools.extend(_flat_tool(spec) for spec in GIT_TOOLS)
-    tools.extend(_flat_tool(spec) for spec in SANDBOX_TOOLS)
-    tools.extend(_flat_tool(spec) for spec in VAULT_TOOLS)
-    tools.extend(_flat_tool(spec) for spec in SKILLS_TOOLS)
+    tools: list[dict[str, Any]] = []
+    for server, specs in servers:
+        for spec in specs:
+            name = str(spec.get("name") or "")
+            if not name or name in INTERNAL_TOOLS:
+                continue
+            tools.append(_flat_tool(spec))
+            TOOL_SERVERS[name] = server
     tools.append(MACRO_RUN_SCHEMA)
+    TOOL_SERVERS[MACRO_RUN] = "macros"
     return tools
 
 
@@ -237,15 +241,12 @@ MCP_LINK_SCHEMA: dict[str, Any] = {
     "type": "function",
     "name": MCP_LINK,
     "description": (
-        "Gateway to every Hippo tool. The individual tools are deliberately not "
-        "listed in this session to keep the context small; mcplink finds and runs "
-        "them for you. action 'search' fuzzy-matches a keyword or tool name and "
-        "returns the matching tools; 'list' returns every tool grouped by category; "
-        "'describe' returns one tool's exact arguments and rules; 'execute' runs a "
-        "tool by name with its arguments. Typical flow: search (or list) to find the "
-        "tool, describe it when you need the exact arguments, then execute it. A tool "
-        "that needs approval asks the user to confirm out loud; wait for the answer, "
-        "then execute it again with the same arguments."
+        "Gateway to every Hippo tool. Actions: 'search' finds a tool, 'describe' "
+        "shows its exact arguments, 'list' lists all tools, and 'execute' runs a "
+        "tool with its name and arguments. If a request likely needs a tool, "
+        "search first and execute a useful match. A tool that needs approval asks "
+        "the user to confirm out loud; wait for the answer, then execute it again "
+        "with the same arguments."
     ),
     "parameters": {
         "type": "object",
@@ -278,15 +279,20 @@ MCP_LINK_SCHEMA: dict[str, Any] = {
 }
 
 MCP_LINK_INSTRUCTIONS = (
-    "Your tools are reached through one gateway tool called mcplink. It is not a list "
-    "of every tool: use mcplink with action 'search' (or 'list') to find a tool, "
-    "'describe' to read its exact arguments, and 'execute' to run it. Never invent a "
-    "tool name; find it with mcplink first. A tool that needs approval asks the user to "
-    "confirm out loud. If the approval question came back as a tool result, speak that "
-    "question and stop: once the user agrees, the call runs by itself, so never repeat "
-    "it and never claim it ran before its result says so. If you asked the question "
-    "yourself before calling, call the tool again with the same arguments when the user "
-    "agrees."
+    "Use the mcplink tool to reach every Hippo tool. Actions: 'search' finds a "
+    "tool, 'describe' shows its arguments, and 'execute' runs it with an exact "
+    "name and arguments. When a request likely needs a tool (fresh facts, web "
+    "search, files, email, jobs, notes, apps, or any action), search mcplink "
+    "first, then immediately execute the best matching tool with its arguments; "
+    "do not search repeatedly. Use 'describe' only when an argument is unclear. "
+    "Quick routes: web search -> web_search; files -> fs_*; email -> email_*; "
+    "notes -> kg_*/kb_*; jobs -> job_*; expenses -> expense_*. Never invent a "
+    "tool name. Do not say you cannot search or lack a tool before you check "
+    "mcplink. A tool that needs approval asks the user to confirm out loud; if "
+    "the question came back as a tool result, speak it and stop — once the user "
+    "agrees the call runs by itself. If you asked before calling, call again "
+    "with the same arguments when the user agrees. Never claim a tool ran "
+    "unless its result says so."
 )
 
 # The full catalogue stays internal: the registry, spoken approvals and MCP
@@ -585,6 +591,57 @@ def request_key(name: str, arguments: dict[str, Any]) -> tuple[Any, ...]:
 # ---------------------------------------------------------------------------
 # Registry construction
 # ---------------------------------------------------------------------------
+
+def _tools_master_enabled() -> bool:
+    """Read gui/runtime master switch read-only without creating a DB during tests."""
+    db_path = ext_store.db_path()
+    if not db_path.is_file():
+        return True
+    try:
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = 'tools_enabled'"
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return True
+    return True if row is None else str(row[0]) != "0"
+
+
+def _tool_override(name: str) -> dict[str, Any]:
+    try:
+        return tool_settings.get_global(name)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _is_tool_enabled(name: str) -> bool:
+    if not _tools_master_enabled():
+        return False
+    server = TOOL_SERVERS.get(name)
+    if server and not tool_settings.server_enabled(server):
+        return False
+    override = _tool_override(name)
+    return bool(override.get("enabled", True))
+
+
+def tools_available(config: dict[str, Any] | None) -> bool:
+    """True when at least one configured MCP server can give the model tools."""
+    if not _tools_master_enabled():
+        return False
+    entries = config.get("mcp_servers") if isinstance(config, dict) else None
+    if not isinstance(entries, dict):
+        # A synthetic config without servers (tests) still gets the tool block.
+        return True
+    for name, settings in entries.items():
+        if not isinstance(settings, dict) or not settings.get("enabled", True):
+            continue
+        if tool_settings.server_enabled(str(name)):
+            return True
+    return False
+
 
 def _tool_timeout(name: str) -> float | None:
     """The per-tool timeout the user set in the Tools panel, or ``None``.
@@ -890,6 +947,8 @@ def build_tool_registry(manager: McpClientManager) -> ToolRegistry:
             category = "vault"
         elif name.startswith("skill_"):
             category = "skills"
+        elif name.startswith("macro_"):
+            category = "macros"
         else:
             category = "web"
         registry.register(
@@ -929,6 +988,8 @@ def configured_servers(config: dict[str, Any]) -> list[tuple[str, str, list[str]
     for name, settings in entries.items():
         if not isinstance(settings, dict) or not settings.get("enabled", True):
             continue
+        if not tool_settings.server_enabled(str(name)):
+            continue
         command = str(settings.get("command") or sys.executable)
         if command in {"python", "python3"}:
             command = sys.executable
@@ -965,7 +1026,8 @@ def instruction_blocks(
             routing = ""
         if routing:
             blocks.append(("routing", routing))
-    blocks.append(("tool_link", MCP_LINK_INSTRUCTIONS))
+    if tools_available(config):
+        blocks.append(("tool_link", MCP_LINK_INSTRUCTIONS))
     try:
         profile_block, hints = assistant.profile_and_suggestions_blocks()
     except Exception:  # a prompt add-on must never stop the session
@@ -973,8 +1035,6 @@ def instruction_blocks(
         profile_block, hints = "", ""
     if profile_block:
         blocks.append(("profile", profile_block))
-    if hints:
-        blocks.append(("hints", hints))
     try:
         skill_block = skills.injection_block()
     except Exception:  # a prompt add-on must never stop the session
@@ -982,6 +1042,9 @@ def instruction_blocks(
         skill_block = ""
     if skill_block:
         blocks.append(("skills", skill_block))
+    # Dynamic blocks come after the static rules so trimming removes them first.
+    if hints:
+        blocks.append(("hints", hints))
     try:
         active_ws = workspace.active_workspace()
     except Exception:  # a prompt add-on must never stop the session
@@ -1075,6 +1138,11 @@ class HippoToolExecutor:
         # on the next tool call without a full session restart (P5 task 5).
         self._hippo_path: Path | None = None
         self._last_hippo_mtime: float | None = None
+        # Spoken filler cues and turn timing, owned by this executor because
+        # the audio client process holds the playback device and events.
+        self._filler = filler_audio.FillerController(
+            filler_audio.FillerSettings.from_config(self.config)
+        )
         if manager is None:
             self._add_configured_servers()
 
@@ -1120,6 +1188,10 @@ class HippoToolExecutor:
         self._prompt_budget_logged = False
         self._turn_origin = "voice"
         try:
+            self._filler.on_session_start(self.config)
+        except Exception:  # noqa: BLE001 - filler must never stop a session
+            logger.exception("Could not start filler cues")
+        try:
             await self.start()
             # Skip events from an earlier session: the browser page is gone and
             # a job that ended yesterday is not news.
@@ -1146,6 +1218,10 @@ class HippoToolExecutor:
                 await runner.stop()
             except Exception:
                 logger.exception("Could not stop the background job runner")
+        try:
+            self._filler.on_session_end()
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not stop filler cues")
         self._connection = None
         async with self._start_lock:
             self._started = False
@@ -1158,6 +1234,31 @@ class HippoToolExecutor:
     def on_connection(self, connection: Any) -> None:
         """Keep the live Realtime link so a status notice can be spoken."""
         self._connection = connection
+
+    # -- spoken filler cues / timing --------------------------------------
+    def set_playback(self, playback: Any) -> None:
+        """Vendor hook: share the playback buffer (or worker commands)."""
+        self._filler.set_playback(playback)
+
+    def on_client_event(self, kind: str, **payload: Any) -> None:
+        """Vendor hook: observe Realtime/playback/tool events for cues + timing."""
+        self._filler.handle_event(str(kind or ""), payload)
+
+    def on_muted(self, muted: bool) -> None:
+        """Vendor hook: mic mute/pause must silence cues immediately."""
+        self._filler.set_muted(bool(muted))
+
+    def set_filler_enabled(self, enabled: bool) -> None:
+        """Instant live toggle from Settings; config is persisted separately."""
+        self._filler.set_enabled(bool(enabled))
+
+    def filler_enabled(self) -> bool:
+        return self._filler.enabled
+
+    def reload_filler_config(self, config: dict[str, Any] | None = None) -> None:
+        """Re-read filler settings (e.g. after a voice/TTS config change)."""
+        self.config = config if isinstance(config, dict) else _load_config()
+        self._filler.apply_config(self.config)
 
     # -- desktop permission cards -----------------------------------------
     def set_event_sink(self, sink: Any) -> None:
@@ -1256,6 +1357,7 @@ class HippoToolExecutor:
         future: asyncio.Future[str] = loop.create_future()
         self._approval_waiters[approval_id] = future
         self._pending_cards[name] = approval_id
+        self._filler.set_awaiting_approval(True)
         self._emit_event(
             {
                 "type": "approval_requested",
@@ -1286,6 +1388,7 @@ class HippoToolExecutor:
             self._approval_waiters.pop(approval_id, None)
             if self._pending_cards.get(name) == approval_id:
                 self._pending_cards.pop(name, None)
+            self._filler.set_awaiting_approval(False)
         # resolve_gui_approval already normalizes the decision; a timeout gives "expired".
         choice = decision
         if choice == "allow_session" and mandatory:
@@ -1642,6 +1745,7 @@ class HippoToolExecutor:
         self._last_transcript_at = time.monotonic()
         pending = self._pending
         if pending is None:
+            self._filler.set_awaiting_approval(False)
             return
         if (
             self._user_turns - pending.turn > APPROVAL_MAX_TURNS
@@ -1649,16 +1753,19 @@ class HippoToolExecutor:
         ):
             logger.info("approval_expired tool=%s", pending.name)
             self._pending = None
+            self._filler.set_awaiting_approval(False)
             return
         if is_denial(text):
             logger.info("approval_answered tool=%s outcome=denied", pending.name)
             logger.info("A pending tool approval was refused out loud")
             self._pending = None
+            self._filler.set_awaiting_approval(False)
         elif pending.send_anyway:
             if is_send_anyway_consent(text):
                 logger.info("approval_answered tool=%s outcome=approved", pending.name)
                 logger.info("A pending send-anyway approval was spoken")
                 pending.approved = True
+                self._filler.set_awaiting_approval(False)
                 self._schedule_auto_run(pending)
             else:
                 self._reask_unclear(pending)
@@ -1666,6 +1773,7 @@ class HippoToolExecutor:
             logger.info("approval_answered tool=%s outcome=approved", pending.name)
             logger.info("A pending tool approval was spoken")
             pending.approved = True
+            self._filler.set_awaiting_approval(False)
             self._schedule_auto_run(pending)
         else:
             self._reask_unclear(pending)
@@ -1708,6 +1816,7 @@ class HippoToolExecutor:
         if self._pending is not pending:
             return  # superseded or expired while the task was queued
         self._pending = None
+        self._filler.set_awaiting_approval(False)
         # A spoken yes approves one call only.
         self._last_transcript = ""
         self._last_transcript_at = 0.0
@@ -1864,9 +1973,61 @@ class HippoToolExecutor:
                     # A spoken yes approves one call only.
                     self._last_transcript = ""
                     self._last_transcript_at = 0.0
+        if approved:
+            self._filler.set_awaiting_approval(False)
         return approved, None
 
     # -- mcplink gateway ----------------------------------------------------
+    @staticmethod
+    def _compact_args(parameters: dict[str, Any]) -> str:
+        props = parameters.get("properties") or {}
+        if not props:
+            return "none"
+        required = set(parameters.get("required") or ())
+        parts: list[str] = []
+        for prop_name, rule in props.items():
+            rule = rule if isinstance(rule, dict) else {}
+            ptype = str(rule.get("type") or "any")
+            star = "*" if prop_name in required else ""
+            enum_vals = rule.get("enum")
+            if isinstance(enum_vals, list) and enum_vals and len(enum_vals) <= 6:
+                ptype = "|".join(str(v) for v in enum_vals)
+            parts.append(f"{prop_name}{star}:{ptype}")
+        return ", ".join(parts)
+
+    def _enabled_tool_entries(self) -> list[dict[str, Any]]:
+        if not _tools_master_enabled():
+            return []
+        try:
+            disabled_servers = {
+                str(name)
+                for name, override in tool_settings.server_overrides().items()
+                if override.get("enabled") is False
+            }
+        except Exception:  # noqa: BLE001 - a settings hiccup must not break search
+            disabled_servers = set()
+        entries: list[dict[str, Any]] = []
+        for tool_name in self.registry.names():
+            tool = self.registry.get(tool_name)
+            if tool is None:
+                continue
+            server = TOOL_SERVERS.get(tool_name)
+            if server and server in disabled_servers:
+                continue
+            override = _tool_override(tool_name)
+            if override.get("enabled") is False:
+                continue
+            entries.append({
+                "name": tool_name,
+                "category": tool.category or "general",
+                "server": tool.category or "general",
+                "description": str(override.get("description") or tool.description or ""),
+                "keywords": str(override.get("keywords") or ""),
+                "parameters": tool.parameters or {},
+                "requires_approval": tool.requires_approval or override.get("approval_policy") == "always",
+            })
+        return entries
+
     async def _execute_mcplink(self, arguments: dict[str, Any]) -> str:
         """Dispatch the single mcplink meta-tool the model is shown.
 
@@ -1874,22 +2035,64 @@ class HippoToolExecutor:
         hands the real tool back to :meth:`execute` so spoken approvals, prompts,
         notices and MCP routing behave exactly as they did before mcplink.
         """
-        action = str(arguments.get("action") or "").strip().lower()
+        raw_action = str(arguments.get("action") or "").strip().lower()
+        action_aliases = {
+            "call": "execute", "run": "execute", "invoke": "execute",
+            "find": "search", "lookup": "search",
+            "schema": "describe", "info": "describe", "inspect": "describe",
+            "all": "list", "ls": "list",
+        }
+        action = action_aliases.get(raw_action, raw_action)
         if action == "search":
-            return self._mcplink_search(str(arguments.get("query") or ""))
+            query = str(
+                arguments.get("query")
+                or arguments.get("keyword")
+                or arguments.get("q")
+                or ""
+            )
+            return self._mcplink_search(query)
         if action == "list":
             return self._mcplink_list()
         if action == "describe":
-            return self._mcplink_describe(str(arguments.get("name") or ""))
+            name = str(
+                arguments.get("name")
+                or arguments.get("tool")
+                or arguments.get("tool_name")
+                or ""
+            )
+            return self._mcplink_describe(name)
         if action == "execute":
-            tool_name = str(arguments.get("name") or "").strip()
+            tool_name = str(
+                arguments.get("name")
+                or arguments.get("tool")
+                or arguments.get("tool_name")
+                or ""
+            ).strip()
             if not tool_name:
-                return "Which tool should I run? Give me its exact name, or search for it first."
+                return "Which tool should I run? Search for it with action 'search' first."
             if tool_name == MCP_LINK:
                 return "mcplink is the gateway itself; name a real tool to execute."
-            tool_args = arguments.get("arguments")
-            if not isinstance(tool_args, dict):
-                tool_args = {}
+            if not _is_tool_enabled(tool_name):
+                return f"The tool '{tool_name}' is turned off in Settings."
+            if self.registry.get(tool_name) is None:
+                return (
+                    f"I don't have a tool named '{tool_name}'.\n"
+                    + self._mcplink_search(tool_name.replace("_", " "))
+                )
+            raw_args = arguments.get("arguments")
+            if raw_args is None:
+                raw_args = arguments.get("args")
+            if raw_args is None:
+                raw_args = arguments.get("parameters")
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args)
+                except ValueError:
+                    return (
+                        "Tool arguments must be valid JSON object. "
+                        f"Call describe on '{tool_name}' to check its arguments."
+                    )
+            tool_args = raw_args if isinstance(raw_args, dict) else {}
             return await self.execute(tool_name, tool_args)
         return (
             "Unknown mcplink action. Use 'search' to find a tool, 'list' to see them "
@@ -1897,74 +2100,45 @@ class HippoToolExecutor:
         )
 
     def _mcplink_search(self, query: str) -> str:
-        query = " ".join(query.split()).lower()
-        if not query:
+        if not _tools_master_enabled():
+            return "All tools are currently turned off in Settings -> Tools."
+        text, scored = tool_search.rank_tools(query, self._enabled_tool_entries())
+        if not text:
             return self._mcplink_list()
-        terms = [word for word in re.split(r"[^a-z0-9_]+", query) if word]
-        names = self.registry.names()
-        fuzzy: set[str] = set()
-        for term in terms:
-            fuzzy.update(difflib.get_close_matches(term, names, n=5, cutoff=0.75))
-        scored: list[tuple[int, str]] = []
-        for tool_name in names:
-            tool = self.registry.get(tool_name)
-            if tool is None:
-                continue
-            low_name = tool_name.lower()
-            low_desc = (tool.description or "").lower()
-            low_cat = (tool.category or "").lower()
-            score = 0
-            if low_name == query:
-                score += 120
-            elif query in low_name:
-                score += 45
-            for term in terms:
-                if term == low_name:
-                    score += 60
-                elif term in low_name:
-                    score += 18
-                if term in low_desc:
-                    score += 6
-                if term in low_cat:
-                    score += 4
-            if tool_name in fuzzy:
-                score += 12
-            if score > 0:
-                scored.append((score, tool_name))
-        scored.sort(key=lambda item: (-item[0], item[1]))
-        top = scored[:8]
+        top = scored[:6]
         if not top:
             return (
-                f"No tools match '{query}'. Try different words, or use action 'list' "
-                "to see everything available."
+                f"No enabled tools match '{query}'. Try broader words or use action 'list' "
+                "to see every category."
             )
-        lines = [f"Tools matching '{query}':"]
-        for _score, tool_name in top:
-            tool = self.registry.get(tool_name)
-            category = (tool.category if tool else "") or "general"
-            approval = " [asks approval]" if (tool and tool.requires_approval) else ""
-            description = _one_line((tool.description if tool else "") or "", 110)
-            lines.append(f"- {tool_name} ({category}){approval}: {description}")
+        lines = [f"Tools matching '{query}' (* = required arg):"]
+        for _score, entry in top:
+            approval = " [asks approval]" if entry["requires_approval"] else ""
+            description = _one_line(entry["description"], 120)
+            args_line = self._compact_args(entry["parameters"])
+            lines.append(
+                f"- {entry['name']} ({entry['category']}){approval}: {description} | args: {args_line}"
+            )
         lines.append(
-            "Use action 'describe' with a tool name for its exact arguments, then 'execute'."
+            "Next: call mcplink with action 'execute', exact 'name', and "
+            "matching 'arguments' now. Use 'describe' only if an argument is "
+            "unclear. Do not repeat the search."
         )
         return "\n".join(lines)
 
     def _mcplink_list(self) -> str:
-        names = self.registry.names()
-        if not names:
-            return "No tools are registered right now."
+        if not _tools_master_enabled():
+            return "All tools are currently turned off in Settings -> Tools."
+        entries = self._enabled_tool_entries()
+        if not entries:
+            return "No tools are enabled right now."
         by_category: dict[str, list[str]] = {}
-        for tool_name in names:
-            tool = self.registry.get(tool_name)
-            category = (tool.category if tool else "") or "general"
-            by_category.setdefault(category, []).append(tool_name)
-        lines = [f"{len(names)} tools available:"]
+        for entry in entries:
+            by_category.setdefault(entry["category"], []).append(entry["name"])
+        lines = [f"{len(entries)} enabled tools:"]
         for category in sorted(by_category):
             lines.append(f"[{category}] " + ", ".join(sorted(by_category[category])))
-        lines.append(
-            "Use action 'describe' with a tool name for its exact arguments, then 'execute'."
-        )
+        lines.append("Use action 'search' or 'describe' for argument details, then 'execute'.")
         return "\n".join(lines)
 
     def _mcplink_describe(self, name: str) -> str:
@@ -2008,6 +2182,10 @@ class HippoToolExecutor:
         if name == MCP_LINK:
             return await self._execute_mcplink(arguments)
         await self.start()
+        if not _is_tool_enabled(name):
+            return f"The tool '{name}' is disabled in Settings."
+        override = _tool_override(name)
+        force_approval = override.get("approval_policy") == "always"
 
         # A send to an address that is not a saved contact asks for "send anyway".
         recipient_unknown = False
@@ -2025,7 +2203,7 @@ class HippoToolExecutor:
         approved = False
         tool = self.registry.get(name)
         gui_turn = self._turn_origin == "typed" and callable(self._event_sink)
-        if gui_turn and tool is not None and tool.requires_approval:
+        if gui_turn and tool is not None and (tool.requires_approval or force_approval):
             if name in self._session_allowed:
                 approved = True
             elif name in self._pending_cards:
@@ -2089,6 +2267,7 @@ class HippoToolExecutor:
                 send_anyway=(name == EMAIL_SEND and recipient_unknown),
                 arguments=dict(arguments),
             )
+            self._filler.set_awaiting_approval(True)
             logger.info("approval_asked tool=%s", name)
             return prompt
         if result.get("ok"):

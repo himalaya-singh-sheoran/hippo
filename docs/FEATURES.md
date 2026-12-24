@@ -34,6 +34,27 @@ Model files live under `models/` and are downloaded by the
   heard, cut on a word boundary.
 - **Early speech start**: each finished sentence goes to TTS as soon as it
   completes (`stream_batch_sentences: 1`).
+- **Spoken filler cues**: short cues hide slow tool/LLM waits so a question
+  never drops into dead silence. Static cues ("One moment.", "Searching the
+  web.") are pre-rendered at session start into `data/filler_cache/` and
+  retried in the background (throttled) while any are missing, so a TTS
+  server that boots after the session still gets its cues; failures fail
+  open to silence. When a real tool call starts, Hippo also narrates it
+  specifically — "Searching the web for latest gyms near you." — synthesised
+  on the spot through the same local TTS endpoint (disk-cached like the
+  static cues), with the cached domain cue as an instant fallback when
+  synthesis is slow or fails. A turn plays at most three short cues: two
+  ambient ones (the generic thinking cue and a "Still working on it."
+  check-in that fills a long silent stretch) plus one tool narration, spaced
+  by a cooldown with no immediate repeats. Cues play on a separate
+  low-priority track through the same speaker, never overlap real answer
+  audio (a stale cue is dropped once answer audio has started), and stop with
+  a short fade on barge-in, mute, approval prompts and offline states. Fast
+  turns under `filler_delay_ms` play nothing. Cue and narration text never
+  enter chat history, events or the LLM prompt.
+- **Turn timing logs**: one count-only `turn_timing` log line per voice turn
+  records STT, both LLM passes, tool execution, first audio and total silence
+  in milliseconds (no transcripts or query text).
 - **Rolling compaction**: voice history compacts every `chat_size` turns into
   a short summary so context stays small.
 - **Provider failure fallback**: an LLM timeout or error ends the turn with a
@@ -46,6 +67,17 @@ Model files live under `models/` and are downloaded by the
 - Runs with no console window; logs go to `logs/hippo-gui*.log`.
 - **Chat view** with user, assistant, and tool bubbles; mic level bar; voice
   on/off; stop; new chat.
+- **Activity trace**: each user turn has one collapsible trace above the
+  reply, across all tool rounds of that turn. It shows only visible actions
+  (heard text, initial thinking, real tool calls, `Reviewed results` for later
+  rounds, spoke); internal `mcplink` search/list/describe lookups and empty
+  zero-second thinking phases are not shown, and a hidden-only lookup keeps
+  the follow-up pass as `Thinking` rather than `Reviewing results`. Running
+  tool rows use plain labels such as `Searching web for “query”`. While running, the header shows a
+  live spinner and the current action; when the turn ends it collapses to a
+  short summary such as `Called web_search · Spoke` with the
+  total time at the right. Clicking the header pins it open; steps with detail
+  open their own payload (arguments, result or spoken text).
 - **Text composer**: typed text becomes a normal user turn and is spoken back.
 - **Workspace panel**: each chat has its own workspace folder; the filesystem
   and document tools get it as an extra allowed root, and the prompts carry
@@ -60,6 +92,17 @@ Model files live under `models/` and are downloaded by the
 - **Settings overlay**: General, Models, Pipeline, Tools, Skills, Memory,
   System, Integrations, Engine, About — including live engine status (port,
   PID, uptime, last error) and health cards for services and MCP servers.
+  The Tools badge shows `Loading…` while MCP servers start; Refresh and the
+  MCP server toggles reload the live catalogue immediately. General also has
+  a **Spoken thinking cues** switch that writes
+  `runtime.client.filler_enabled` and updates the live voice executor without
+  a restart.
+- **Readable controls**: themed text selection, a visible off-state toggle
+  switch, word-wrapped prompt and skill editors, and elided sidebar rows and
+  pipeline lines so long names never overflow.
+- **Chat names**: a new chat is titled from the first real user message
+  (bare greetings keep the default `New chat` name), wake-word typos such as
+  `Hi Po. Uh …` are stripped, and attachment-only turns take the file name.
 - **Engine recovery**: bounded auto-reconnect when the voice server drops the
   WebSocket, and bounded restart of a failed voice-server start; New chat /
   Apply & Restart retry on demand.
@@ -73,7 +116,16 @@ Model files live under `models/` and are downloaded by the
 - The model receives **one** function schema (`tool-link`) and discovers the
   rest on demand: `list`, `search`, `describe`, `call`.
 - The search index is built from the live MCP `tools/list`, not a
-  hand-written catalogue.
+  hand-written catalogue, and ranks with `tool_search.py` (Hinglish-aware,
+  stopwords dropped, light stemming, domain synonyms, fuzzy names).
+- The voice `mcplink` gateway uses the same ranking, lists macro and skill
+  tools, returns compact argument specs with each match, and honours the
+  Settings → Tools switches (master, per-server, per-tool, approval policy).
+- General questions that name no tool keyword (for example "best place to
+  eat dosa in Hyderabad") still rank `web_search` as a fallback match.
+- Tool instructions are added to the prompt only when tools are available.
+  The prompt stays short: it names `mcplink` (or `tool-link` in typed chat),
+  its actions, and the rule to search it first for requests that need a tool.
 - A master **Tools enabled** switch removes `tool-link` from the model
   request without deleting settings.
 - Argument errors name the allowed fields and give one repair chance per call.

@@ -216,6 +216,13 @@ def test_catalogue() -> None:
         "skill_import",
         "skill_enable",
         "skill_disable",
+        "macro_create",
+        "macro_list",
+        "macro_get",
+        "macro_edit",
+        "macro_delete",
+        "macro_export",
+        "macro_import",
         "macro_run",
     ]
     assert "email_get_draft" not in names

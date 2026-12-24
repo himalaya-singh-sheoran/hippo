@@ -1,10 +1,11 @@
 """Headless checks for the progress-status UI (hippo_gui/progress.py).
 
-Covers the pure helpers, the StepStack component (lifecycle, ordering,
-collapse, cancellation, props) and the EngineStepTracker adapter (mcplink
-resolution, error/cancel mapping, stray-event handling), plus an offscreen
-MainWindow smoke test that proves tool events update the trace drawer in
-place without rebuilding the chat.
+Covers the pure helpers, the ActivityTraceWidget / ActivityStepRow component
+(lifecycle, ordering, collapse, cancellation, props, explicit API and pinned
+expansion) and the EngineStepTracker adapter (mcplink resolution, error/cancel
+mapping, stray-event handling), plus an offscreen MainWindow smoke test that
+proves tool events update the trace drawer in place without rebuilding the
+chat.
 
 Run: python test_progress_ui.py
 """
@@ -31,6 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtWidgets import QApplication
 
 from hippo_gui.progress import (
+    ActivityStepRow,
+    ActivityTraceWidget,
     EngineStepTracker,
     StepStack,
     format_duration,
@@ -155,14 +158,16 @@ class StepStackTests(unittest.TestCase):
         self.assertFalse(self.stack.collapsed)  # one step still running
         self.stack.step_end(b, status="ok")
         self.assertTrue(self.stack.collapsed)
-        self.assertIn("2 steps", self.stack._summary_label.text())
-        # Clicking the summary re-expands the dimmed rows.
-        self.stack._set_collapsed(False)
+        summary = self.stack._summary_label.text()
+        self.assertIn("Thought for", summary)
+        self.assertIn("Called web_search", summary)
+        # Clicking the header re-expands the step rows.
+        self.stack.set_expanded(True, animate=False)
         self.assertFalse(self.stack.collapsed)
         self.assertFalse(self.stack._rows[a].isHidden())
 
     def test_no_auto_collapse_while_a_row_is_expanded(self):
-        a = self.stack.step_start(kind="thinking")
+        a = self.stack.step_start(kind="thinking", detail="pondering")
         self.stack._rows[a].toggle(True)
         self.stack.step_end(a, status="ok")
         self.assertFalse(self.stack.collapsed)
@@ -190,7 +195,7 @@ class StepStackTests(unittest.TestCase):
 
     def test_auto_expand_while_running_collapses_on_end(self):
         self.stack.set_auto_expand_while_running(True)
-        sid = self.stack.step_start(kind="thinking")
+        sid = self.stack.step_start(kind="thinking", detail="pondering")
         row = self.stack._rows[sid]
         self.assertTrue(row.expanded)
         self.stack.step_end(sid, status="ok")
@@ -225,6 +230,61 @@ class StepStackTests(unittest.TestCase):
         self.assertNotIn("still working", self.stack._rows[sid]._label.text())
 
 
+class ActivityTraceApiTests(unittest.TestCase):
+    def setUp(self):
+        self.trace = ActivityTraceWidget(summary_delay_s=0.0)
+        self.trace.set_reduced_motion(True)
+        self.trace.show()
+
+    def test_add_update_complete_contract(self):
+        row = self.trace.add_step("think", "Thinking")
+        self.assertIsInstance(row, ActivityStepRow)
+        self.assertEqual(row.status, "running")
+        self.assertTrue(self.trace._rows["think"] is row)
+
+        self.trace.update_step(
+            "think", status="ok", duration=2.4, detail="Plan ready"
+        )
+        self.assertEqual(row.status, "ok")
+        self.assertAlmostEqual(row.duration_sec, 2.4, places=2)
+        self.assertEqual(row.detail_text, "Plan ready")
+        self.assertTrue(self.trace.expanded)
+
+        self.trace.complete_turn(summary="Thought for 2.4s")
+        self.assertFalse(self.trace.expanded)
+        self.assertEqual(self.trace._summary_label.text(), "Thought for 2.4s")
+
+    def test_complete_turn_keeps_user_pinned_trace_open(self):
+        self.trace.add_step("a", "Thinking")
+        self.trace.add_step("b", "Calling web_search")
+        self.trace.set_expanded(True, animate=False)
+        self.trace._user_pinned = True
+        self.trace.complete_turn()
+        self.assertTrue(self.trace.expanded)
+
+    def test_step_chevron_and_expansion_require_detail(self):
+        row = self.trace.add_step("a", "Thinking")
+        self.assertFalse(row.has_detail)
+        self.assertTrue(row._chevron.isHidden())
+        self.trace.update_step("a", detail="Arguments\n{}")
+        self.assertTrue(row.has_detail)
+        self.assertFalse(row._chevron.isHidden())
+        row.toggle(True)
+        self.assertTrue(row.expanded)
+        # The detail box must be tall enough to show its text (not a 25px slit).
+        self.assertGreaterEqual(
+            row._detail_wrap.maximumHeight(),
+            row._detail.fontMetrics().lineSpacing() + 30,
+        )
+        self.assertTrue(row._detail.isVisible())
+        self.trace.set_expanded(False, animate=False)
+        self.assertFalse(self.trace.expanded)
+        self.assertFalse(self.trace._body.isVisible())
+        self.trace.set_expanded(True, animate=False)
+        self.assertTrue(self.trace._body.isVisible())
+        self.assertEqual(self.trace._body.maximumHeight(), 16777215)
+
+
 class EngineStepTrackerTests(unittest.TestCase):
     def setUp(self):
         self.stack = make_stack()
@@ -247,12 +307,12 @@ class EngineStepTrackerTests(unittest.TestCase):
         self.tracker.handle(
             {"type": "tool_call", "name": "mcplink", "arguments": MCPLINK_SEARCH}
         )
-        tool = steps_of(self.stack)[2]
+        tool = steps_of(self.stack)[-1]
         self.assertEqual(tool.kind, "calling_tool")
         self.assertEqual(tool.tool_name, "web_search")
         self.assertIn("Arguments", tool.detail)
-        # Thinking was closed when the tool call started.
-        self.assertEqual(steps_of(self.stack)[1].status, "ok")
+        # The zero-second first thinking phase adds no value and is pruned.
+        self.assertFalse(any(step.kind == "thinking" for step in steps_of(self.stack)))
 
         self.tracker.handle(
             {
@@ -311,9 +371,8 @@ class EngineStepTrackerTests(unittest.TestCase):
         )
         self.tracker.handle({"type": "response_done", "status": "cancelled"})
         steps = steps_of(self.stack)
-        # The thinking step had already completed (it produced the tool call),
-        # so only the still-open tool step is cancelled.
-        self.assertEqual([step.status for step in steps], ["ok", "cancelled"])
+        # The trivial thinking step was pruned; the still-open tool is cancelled.
+        self.assertEqual([step.status for step in steps], ["cancelled"])
         self.assertIn("Cancelled", self.stack._rows[self.stack._order[-1]]._label.text())
         self.assertTrue(self.stack.collapsed)
 
@@ -355,6 +414,73 @@ class EngineStepTrackerTests(unittest.TestCase):
         )
         self.assertFalse(self.stack.has_content)
 
+    def test_tool_lookup_hidden_and_followup_is_reviewing(self):
+        self.tracker.handle({"type": "speech_stopped"})
+        self.tracker.handle({"type": "user_transcript", "text": "Latest Naruto season?"})
+        self.tracker.handle({"type": "response_started"})
+        self.tracker.handle(
+            {
+                "type": "tool_call",
+                "call_id": "s1",
+                "name": "mcplink",
+                "arguments": '{"action": "search", "query": "latest season of Naruto"}',
+            }
+        )
+        # Internal gateway lookup is hidden from the visible step list.
+        self.assertFalse(
+            any(step.kind == "calling_tool" for step in steps_of(self.stack))
+        )
+        self.tracker.handle(
+            {
+                "type": "tool_result",
+                "call_id": "s1",
+                "name": "mcplink",
+                "ok": True,
+                "status": "{}",
+            }
+        )
+        self.tracker.handle({"type": "response_done", "status": "completed"})
+        self.assertTrue(self.tracker.awaiting_followup)
+
+        self.tracker.handle({"type": "response_started"})
+        # Only a hidden search ran, so the follow-up pass is still thinking.
+        self.assertEqual(steps_of(self.stack)[-1].kind, "thinking")
+        self.tracker.handle(
+            {
+                "type": "tool_call",
+                "call_id": "w1",
+                "name": "mcplink",
+                "arguments": MCPLINK_SEARCH,
+            }
+        )
+        tool = steps_of(self.stack)[-1]
+        self.assertEqual(tool.tool_name, "web_search")
+        self.assertEqual(tool.label, "Searching web for “climate news”")
+        self.tracker.handle({"type": "response_done", "status": "completed"})
+        # The tool result arrives after response_done: keep the row open.
+        self.assertTrue(self.tracker.awaiting_followup)
+        self.assertEqual(tool.status, "running")
+        self.tracker.handle(
+            {
+                "type": "tool_result",
+                "call_id": "w1",
+                "name": "mcplink",
+                "ok": True,
+                "status": '{"results": [{"title": "x"}]}',
+            }
+        )
+        self.assertEqual(tool.status, "ok")
+        self.assertIn("Result", tool.detail)
+        self.assertIn('"results"', tool.detail)
+
+        self.tracker.handle({"type": "response_started"})
+        self.assertEqual(steps_of(self.stack)[-1].kind, "reviewing")
+        self.tracker.handle({"type": "assistant_text", "text": "The latest is Boruto."})
+        self.tracker.handle({"type": "playback_started"})
+        self.tracker.handle({"type": "playback_stopped"})
+        self.tracker.handle({"type": "response_done", "status": "completed"})
+        self.assertFalse(self.tracker.awaiting_followup)
+
     def test_speech_started_starts_a_fresh_turn(self):
         self.tracker.handle({"type": "response_started"})
         self.tracker.handle(
@@ -395,6 +521,7 @@ class MainWindowSmokeTests(unittest.TestCase):
         window = self.window
         window.active_session_id = str(window.backend.ensure_session().get("id") or "")
         window._trace.pop(window.active_session_id, None)
+        window._reset_steps()
 
     def _trace_items(self) -> list:
         return self.window._trace.get(self.window.active_session_id, [])
@@ -411,12 +538,13 @@ class MainWindowSmokeTests(unittest.TestCase):
 
     def test_tool_events_update_trace_in_place(self):
         window = self.window
+        window._on_event({"type": "response_started"})
+        APP.processEvents()
         chat_before = [
             window.chat_layout.itemAt(i).widget()
             for i in range(window.chat_layout.count())
         ]
 
-        window._on_event({"type": "response_started"})
         window._on_event(
             {"type": "tool_call", "call_id": "c1", "name": "mcplink", "arguments": MCPLINK_SEARCH}
         )
@@ -461,6 +589,80 @@ class MainWindowSmokeTests(unittest.TestCase):
         self.assertIs(self._trace_items(), before)
         self.assertEqual(len(self._rendered_rows()), 1)
 
+    def test_tool_rounds_stay_in_one_trace(self):
+        window = self.window
+        window._on_event({"type": "speech_started"})
+        trace = window._active_trace
+        self.assertIsNotNone(trace)
+        trace.set_reduced_motion(True)
+        window._on_event({"type": "speech_stopped"})
+        window._on_event({"type": "user_transcript", "text": "Latest Naruto season?"})
+        window._on_event({"type": "response_started"})
+        window._on_event(
+            {
+                "type": "tool_call",
+                "call_id": "s1",
+                "name": "mcplink",
+                "arguments": '{"action": "search", "query": "latest season of Naruto"}',
+            }
+        )
+        window._on_event({"type": "response_done", "status": "completed"})
+        self.assertFalse(window._trace_turn_closed)
+        window._on_event(
+            {
+                "type": "tool_result",
+                "call_id": "s1",
+                "name": "mcplink",
+                "ok": True,
+                "status": "{}",
+            }
+        )
+        window._on_event({"type": "response_started"})
+        window._on_event(
+            {
+                "type": "tool_call",
+                "call_id": "w1",
+                "name": "mcplink",
+                "arguments": MCPLINK_SEARCH,
+            }
+        )
+        window._on_event({"type": "response_done", "status": "completed"})
+        self.assertFalse(window._trace_turn_closed)
+        window._on_event(
+            {
+                "type": "tool_result",
+                "call_id": "w1",
+                "name": "mcplink",
+                "ok": True,
+                "status": '{"results": []}',
+            }
+        )
+        window._on_event({"type": "response_started"})
+        window._on_event({"type": "assistant_text", "text": "The latest is Boruto."})
+        window._on_event({"type": "playback_started"})
+        window._on_event({"type": "playback_stopped"})
+        window._on_event({"type": "response_done", "status": "completed"})
+        APP.processEvents()
+        self.assertTrue(window._trace_turn_closed)
+        self.assertIs(window._active_trace, trace)
+        self.assertTrue(trace.collapsed)
+        traces = []
+        for index in range(window.chat_layout.count()):
+            item = window.chat_layout.itemAt(index)
+            widget = item.widget() if item is not None else None
+            if isinstance(widget, ActivityTraceWidget):
+                traces.append(widget)
+        self.assertEqual(traces, [trace])
+        steps = steps_of(trace)
+        self.assertFalse(
+            any("tools matching" in step.tool_name for step in steps)
+        )
+        self.assertTrue(any(step.tool_name == "web_search" for step in steps))
+        self.assertTrue(any(step.kind == "reviewing" for step in steps))
+        summary = trace._summary_label.text()
+        self.assertNotIn("tools matching", summary)
+        self.assertIn("web_search", summary)
+
     def test_clear_trace_empties_the_page(self):
         window = self.window
         window._on_event({"type": "response_started"})
@@ -497,7 +699,7 @@ class DemoModuleTests(unittest.TestCase):
         steps = steps_of(window.stack)
         self.assertEqual(
             [step.kind for step in steps],
-            ["transcribing", "thinking", "calling_tool"],
+            ["transcribing", "calling_tool"],
         )
         self.assertEqual(steps[-1].tool_name, "web_search")
         # Scheduled mock timers must be cancellable (no crash on close).

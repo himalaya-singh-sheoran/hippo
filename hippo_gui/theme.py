@@ -34,6 +34,10 @@ DARK: dict[str, str] = {
     "accent_border": "rgba(236,143,52,107)",
     "active_bg": "rgba(236,143,52,33)",
     "amber_glow": "rgba(236,143,52,71)",
+    "selection_bg": "#4d3822",
+    "toggle_off_bg": "#2e2822",
+    "toggle_off_border": "#5b5145",
+    "toggle_thumb": "#ffffff",
     # Bubbles and avatars
     "user_bubble": "#302418",
     "user_border": "#443424",
@@ -96,6 +100,10 @@ LIGHT: dict[str, str] = {
     "accent_border": "rgba(212,114,24,92)",
     "active_bg": "#f6eadc",
     "amber_glow": "rgba(212,114,24,51)",
+    "selection_bg": "#f0d4b9",      # with #241f18 ink = 11.54:1 contrast
+    "toggle_off_bg": "#e2dbd0",
+    "toggle_off_border": "#8d806f", # 3.85:1 against #ffffff
+    "toggle_thumb": "#ffffff",
     # Bubbles and avatars
     "user_bubble": "#f7ece0",
     "user_border": "#ead5bc",
@@ -120,10 +128,11 @@ LIGHT: dict[str, str] = {
     "cm": "#8c8273",
     "str": "#3f6f3b",
     # Buttons and overlays
-    "send_a": "#e8892c",
-    "send_b": "#d06f15",
-    "send_hover_a": "#f0953c",
-    "send_hover_b": "#dc781c",
+    # Accessible primary button gradient (#ffffff on #b85b0c = 4.63:1, #9c4b08 = 6.13:1)
+    "send_a": "#b85b0c",
+    "send_b": "#9c4b08",
+    "send_hover_a": "#9c4b08",
+    "send_hover_b": "#853f06",
     "send_text": "#ffffff",
     "disabled_bg": "#e7e1d6",
     "disabled_text": "#8c8273",
@@ -243,19 +252,20 @@ def palette(theme: str) -> dict[str, str]:
     return LIGHT if str(theme).lower() == "light" else DARK
 
 
-def _render_svg(svg: str, size: int, dpr: int = 2) -> QPixmap:
+def _render_svg(svg: str, size: int, dpr: int = 3) -> QPixmap:
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
     pixmap = QPixmap(max(1, int(size * dpr)), max(1, int(size * dpr)))
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     renderer.render(painter)
     painter.end()
     pixmap.setDevicePixelRatio(float(dpr))
     return pixmap
 
 
-def mascot_pixmap(size: int, dpr: int = 2) -> QPixmap:
+def mascot_pixmap(size: int, dpr: int = 3) -> QPixmap:
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">'
         + MASCOT_BODY
@@ -287,9 +297,9 @@ def icon_pixmap(
     color: str,
     size: int = 16,
     *,
-    stroke_width: float = 1.7,
+    stroke_width: float = 1.85,
     fill: bool = False,
-    dpr: int = 2,
+    dpr: int = 3,
 ) -> QPixmap:
     body = ICONS.get(name, ICONS["info"])
     if fill:
@@ -327,6 +337,10 @@ def build_stylesheet(theme: str) -> str:
 QWidget {{
     background: transparent;
     font-size: 12px;
+}}
+QPlainTextEdit, QTextEdit, QLineEdit, QAbstractItemView {{
+    selection-background-color: {p['selection_bg']};
+    selection-color: {p['text']};
 }}
 QToolTip {{
     background: {p['elev']};
@@ -687,52 +701,60 @@ QLabel#sysPill {{
     background: {p['panel_2']}; padding: 5px 13px; border-radius: 14px;
 }}
 QLabel#toolMsg {{ font-size: 11px; color: {p['text_faint']}; background: transparent; border: none; }}
-QFrame#stepsHost {{
-    background: {p['surface_glass']};
-    border: 1px solid {p['border']};
-    border-radius: 12px;
+/* ---- grouped activity trace (hippo_gui.progress) ---- */
+QWidget#ActivityTrace {{ background: transparent; border: none; }}
+QFrame#ActivityTraceHeader {{
+    background: transparent;
+    border: 1px solid {p['border_soft']};
+    border-radius: 8px;
 }}
-
-/* ---- progress-status step stack (hippo_gui.progress) ---- */
-QWidget#stepStack, QFrame#stepStack {{ background: transparent; border: none; }}
-QFrame#stepRow {{
-    background: transparent; border: 1px solid transparent; border-radius: 9px;
+QFrame#ActivityTraceHeader:hover {{ background: {p['hover']}; }}
+QLabel#ActivitySummary {{
+    font-size: 12px; color: {p['text_dim']};
+    background: transparent; border: none;
 }}
-QFrame#stepRow:hover {{ background: {p['hover']}; }}
-QFrame#stepRow[status="running"] {{
+QLabel#ActivityDuration {{
+    font-size: 11px; color: {p['text_faint']};
+    background: transparent; border: none;
+}}
+QPushButton#ActivityChevron {{
+    border: none; border-radius: 5px; background: transparent; padding: 0;
+}}
+QPushButton#ActivityChevron:hover {{ background: {p['hover']}; }}
+QPushButton#ActivityChevron:focus {{ border: 1px solid {p['accent_border']}; }}
+QWidget#ActivityBody, QWidget#ActivityRows,
+QWidget#ActivityStepRow, QWidget#ActivityStepDetailWrap {{
+    background: transparent; border: none;
+}}
+QFrame#ActivityGuide {{ background: {p['border']}; border: none; }}
+QFrame#ActivityStepHeader {{
+    background: transparent; border: 1px solid transparent; border-radius: 6px;
+}}
+QFrame#ActivityStepHeader:hover {{ background: {p['hover']}; }}
+QFrame#ActivityStepHeader[status="running"] {{
     background: {p['accent_dim']}; border-color: {p['accent_border']};
 }}
-QFrame#stepRow[status="error"] {{ background: {p['red_dim']}; border-color: {p['red']}; }}
-QLabel#stepLabel {{
-    font-size: 12px; color: {p['text_dim']}; background: transparent; border: none;
+QFrame#ActivityStepHeader[status="error"] {{
+    background: {p['red_dim']}; border-color: {p['red']};
 }}
-QFrame#stepRow[status="running"] QLabel#stepLabel {{ color: {p['text']}; }}
-QFrame#stepRow[status="error"] QLabel#stepLabel {{ color: {p['red']}; }}
-QLabel#stepTime {{
-    font-family: {mono}; font-size: 9.5px; color: {p['text_faint']};
-    background: {p['panel_2']}; border: 1px solid {p['border_soft']};
-    border-radius: 7px; padding: 1px 5px;
+QLabel#ActivityStepLabel {{
+    font-size: 12px; color: {p['text_dim']};
+    background: transparent; border: none;
 }}
-QPushButton#stepToggle {{
-    border: none; border-radius: 6px; background: transparent; padding: 0;
+QFrame#ActivityStepHeader[status="running"] QLabel#ActivityStepLabel {{ color: {p['text']}; }}
+QFrame#ActivityStepHeader[status="error"] QLabel#ActivityStepLabel {{ color: {p['red']}; }}
+QLabel#ActivityStepDuration {{
+    font-size: 11px; color: {p['text_faint']};
+    background: transparent; border: none;
 }}
-QPushButton#stepToggle:hover {{ background: {p['hover']}; }}
-QPushButton#stepToggle:focus {{ border: 1px solid {p['accent_border']}; }}
-QPlainTextEdit#stepDetail {{
+QPlainTextEdit#ActivityStepDetail {{
     background: {p['code_bg']}; color: {p['code_text']};
     border: 1px solid {p['border_soft']}; border-radius: 8px;
     font-size: 11px; padding: 8px 10px;
-    selection-background-color: {p['accent_dim_solid']};
+    selection-background-color: {p['selection_bg']}; selection-color: {p['text']};
 }}
-QPlainTextEdit#stepDetail[mono="true"] {{
+QPlainTextEdit#ActivityStepDetail[mono="true"] {{
     font-family: {mono}; font-size: 10.5px;
-}}
-QFrame#stepSummary {{
-    background: {p['panel_2']}; border: 1px solid {p['border_soft']}; border-radius: 9px;
-}}
-QFrame#stepSummary:hover {{ background: {p['hover']}; border-color: {p['accent_border']}; }}
-QLabel#stepSummaryLabel {{
-    font-size: 11px; color: {p['text_dim']}; background: transparent; border: none;
 }}
 QLabel#emptyText {{ font-size: 12px; color: {p['text_faint']}; }}
 QFrame#codeBlock {{
@@ -761,7 +783,7 @@ QPushButton#copyBtn:hover {{ background: {p['hover']}; color: {p['accent_text']}
 QPlainTextEdit#codeText {{
     background: {p['code_bg']}; color: {p['code_text']}; border: none;
     font-family: {mono}; font-size: 11.5px;
-    padding: 10px 12px; selection-background-color: {p['accent_dim_solid']};
+    padding: 10px 12px; selection-background-color: {p['selection_bg']}; selection-color: {p['text']};
 }}
 
 QFrame#inputZone {{
@@ -903,7 +925,7 @@ QLabel#listenTime {{
 QLabel#autoLabel {{ font-size: 11px; color: {p['text_dim']}; background: transparent; border: none; }}
 QTextEdit#msgInput {{
     background: transparent; border: none; color: {p['text']};
-    font-size: 13.5px; padding: 4px 2px; selection-background-color: {p['accent_dim_solid']};
+    font-size: 13.5px; padding: 4px 2px; selection-background-color: {p['selection_bg']}; selection-color: {p['text']};
 }}
 QPushButton#sendBtn {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {send_a}, stop:1 {send_b});
@@ -1082,14 +1104,14 @@ QComboBox:focus {{ border-color: {p['accent']}; }}
 QComboBox::drop-down {{ border: none; width: 22px; }}
 QComboBox QAbstractItemView {{
     background: {p['elev']}; border: 1px solid {p['border']};
-    selection-background-color: {p['accent_dim_solid']};
+    selection-background-color: {p['selection_bg']}; selection-color: {p['text']};
     selection-color: {p['text']}; color: {p['text_dim']};
     outline: none; padding: 4px;
 }}
 QLineEdit {{
     padding: 7px 10px; border-radius: 9px; border: 1px solid {p['border']};
     background: {p['input_bg']}; color: {p['text']}; font-size: 12px;
-    selection-background-color: {p['accent_dim_solid']};
+    selection-background-color: {p['selection_bg']}; selection-color: {p['text']};
 }}
 QLineEdit:focus {{ border-color: {p['accent']}; }}
 QLineEdit:disabled {{ color: {p['disabled_text']}; background: {p['disabled_bg']}; }}
@@ -1100,13 +1122,13 @@ QPlainTextEdit#pipeCode {{
     border: 1px solid {p['border_soft']}; border-radius: 9px;
     background: {p['code_bg']}; color: {p['code_text']};
     font-family: {mono}; font-size: 11px;
-    padding: 9px 11px; selection-background-color: {p['accent_dim_solid']};
+    padding: 9px 11px; selection-background-color: {p['selection_bg']}; selection-color: {p['text']};
 }}
 QPlainTextEdit#bodyText {{
     border: 1px solid {p['border_soft']}; border-radius: 9px;
     background: {p['code_bg']}; color: {p['text_dim']};
     font-family: {mono}; font-size: 11px; padding: 8px 10px;
-    selection-background-color: {p['accent_dim_solid']};
+    selection-background-color: {p['selection_bg']}; selection-color: {p['text']};
 }}
 QPushButton#reloadBtn {{
     padding: 6px 12px; border-radius: 8px; border: 1px solid {p['border']};
@@ -1602,7 +1624,7 @@ QPushButton#copyBtn:hover {{ background: {p['hover']}; color: {p['text']}; }}
 QPlainTextEdit#codeText {{
     background: {p['code_bg']}; color: {p['code_text']}; border: none;
     font-family: {mono}; font-size: 12px;
-    padding: 14px; selection-background-color: {p['accent_dim_solid']};
+    padding: 14px; selection-background-color: {p['selection_bg']}; selection-color: {p['text']};
 }}
 QPushButton#jumpLatest {{
     background: {p['elev']}; border: 1px solid {p['border']}; border-radius: 16px;
@@ -1631,7 +1653,7 @@ QPushButton#micBtn[paused="true"], QPushButton#micBtn[muted="true"], QPushButton
 }}
 QTextEdit#msgInput {{
     background: transparent; border: none; color: {p['text']};
-    font-size: 14px; padding: 5px 2px; selection-background-color: {p['accent_dim_solid']};
+    font-size: 14px; padding: 5px 2px; selection-background-color: {p['selection_bg']}; selection-color: {p['text']};
 }}
 QPushButton#sendBtn {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {send_a}, stop:1 {send_b});
@@ -1739,7 +1761,7 @@ QPlainTextEdit#bodyText {{
     border: 1px solid {p['border_soft']}; border-radius: 8px;
     background: {p['card']}; color: {p['text_dim']};
     font-family: {sans}; font-size: 12.5px; padding: 8px 10px;
-    selection-background-color: {p['accent_dim_solid']};
+    selection-background-color: {p['selection_bg']}; selection-color: {p['text']};
 }}
 
 QFrame#approvalCard {{
@@ -2022,9 +2044,83 @@ QLabel#traceStatus[status="ok"] {{ color: {p['green']}; }}
 QLabel#traceStatus[status="error"], QLabel#traceStatus[status="denied"] {{ color: {p['red']}; }}
 QLabel#sTime {{ font-size: 10.5px; color: {p['text_faint']}; background: transparent; border: none; }}
 QFrame#sysLine {{ background: {p['border_soft']}; border: none; }}
-QPushButton#bannerLink {{
-    border: none; background: transparent; padding: 0px 2px;
-    color: {p['accent_text']}; font-size: 12px; font-weight: 600;
+
+QPlainTextEdit#promptEdit {{
+    border: 1px solid {p['border']}; border-radius: 10px;
+    background: {p['code_bg']}; color: {p['text']};
+    font-family: {sans}; font-size: 13px;
+    padding: 12px 14px;
+    selection-background-color: {p['selection_bg']};
+    selection-color: {p['text']};
 }}
-QPushButton#bannerLink:hover {{ color: {p['accent']}; }}
+QPlainTextEdit#promptEdit:focus {{
+    border: 1.5px solid {p['accent']};
+}}
+
+/* Active sidebar row: crisp rounded inset card */
+QFrame#sessionItem {{
+    border: 1px solid transparent; border-radius: 10px; background: transparent;
+}}
+QFrame#sessionItem:hover {{ background: {p['hover']}; }}
+QFrame#sessionItem[active="true"] {{
+    background: {p['active_bg']};
+    border: 1px solid {p['accent_border']};
+}}
+
+/* Consistent text-action buttons across all Settings pages and modals */
+QPushButton#modalPrimary,
+QPushButton#reloadBtn,
+QPushButton#cancelBtn,
+QPushButton#dangerBtn,
+QPushButton#addModel {{
+    min-height: 34px;
+    padding: 0 14px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+}}
+QPushButton#modalPrimary,
+QPushButton#addModel {{
+    font-weight: 600;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {send_a}, stop:1 {send_b});
+    color: {p['send_text']};
+    border: 1px solid {send_b};
+}}
+QPushButton#modalPrimary:hover,
+QPushButton#addModel:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {send_hover_a}, stop:1 {send_hover_b});
+    border-color: {send_hover_b};
+}}
+QPushButton#modalPrimary:disabled,
+QPushButton#addModel:disabled {{
+    background: {p['disabled_bg']};
+    color: {p['disabled_text']};
+    border-color: {p['border_soft']};
+}}
+QPushButton#reloadBtn {{
+    background: {p['elev']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+}}
+QPushButton#reloadBtn:hover {{
+    background: {p['hover']};
+    border-color: {p['border_strong']};
+}}
+QPushButton#cancelBtn {{
+    background: transparent;
+    color: {p['text_dim']};
+    border: 1px solid transparent;
+}}
+QPushButton#cancelBtn:hover {{
+    background: {p['hover']};
+    color: {p['text']};
+}}
+QPushButton#dangerBtn {{
+    background: transparent;
+    color: {p['red']};
+    border: 1px solid {p['red']};
+}}
+QPushButton#dangerBtn:hover {{
+    background: {p['red_dim']};
+}}
 """

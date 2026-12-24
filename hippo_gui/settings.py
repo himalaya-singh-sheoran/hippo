@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QObject, QPoint, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtGui import QColor, QDesktopServices, QTextOption
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -105,6 +105,7 @@ TYPE_SHORT = {
 MODEL_DISPLAY = {
     "whisper-tiny.en": "Whisper-tiny",
     "parakeet-tdt": "Parakeet TDT",
+    "parakeet-tdt-0.6b-v3-int8": "Parakeet TDT 0.6B",
     "llama3.2:3b": "Llama 3.2 (3B)",
     "local-qwen35-4b": "Qwen 3.5 4B",
     "piper-en-low": "Piper (en-low)",
@@ -376,7 +377,7 @@ class ModelModal(QDialog):
         cancel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         cancel_btn.clicked.connect(self.reject)
         self.save_btn = QPushButton("Save Changes" if model else "Add Model")
-        self.save_btn.setObjectName("sendBtn")
+        self.save_btn.setObjectName("modalPrimary")
         self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.save_btn.clicked.connect(self._save)
@@ -543,6 +544,7 @@ class SettingsPage(QWidget):
     pipeline_applied = Signal(dict)
     engine_restart_requested = Signal()
     voice_toggled = Signal(bool)
+    filler_toggled = Signal(bool)
     auto_submit_changed = Signal(bool)
     stream_replies_changed = Signal(bool)
     gpu_changed = Signal(bool)
@@ -701,7 +703,7 @@ class SettingsPage(QWidget):
         nav_title.setContentsMargins(10, 4, 0, 10)
         nav_layout.addWidget(nav_title)
 
-        display_labels = {"system": "System Prompt"}
+        display_labels: dict[str, str] = {}
         nav_groups = (
             ("APPEARANCE", ("general",)),
             ("AI & VOICE", ("models", "pipeline")),
@@ -867,11 +869,17 @@ class SettingsPage(QWidget):
         card, card_layout, _ = _make_card("Chat & Voice")
         card_layout.setContentsMargins(16, 4, 16, 4)
         self.voice_toggle = ToggleSwitch(theme=self.theme)
+        self.filler_toggle = ToggleSwitch(theme=self.theme)
         self.auto_toggle = ToggleSwitch(theme=self.theme)
         self.stream_toggle = ToggleSwitch(theme=self.theme)
         self._add_rows(
             card_layout,
             [
+                _set_row(
+                    "Spoken thinking cues",
+                    "Play short cached cues like \"One moment\" while a tool or model is working.",
+                    self.filler_toggle,
+                ),
                 _set_row(
                     "Auto-submit voice transcripts",
                     "Send detected speech to the LLM automatically when you finish speaking.",
@@ -898,6 +906,7 @@ class SettingsPage(QWidget):
         layout.addStretch(1)
 
         self.voice_toggle.toggled.connect(self._on_voice_toggle)
+        self.filler_toggle.toggled.connect(self._on_filler_toggle)
         self.auto_toggle.toggled.connect(self._on_auto_toggle)
         self.stream_toggle.toggled.connect(self._on_stream_toggle)
         return pane
@@ -952,7 +961,6 @@ class SettingsPage(QWidget):
         self.models_list_layout.setContentsMargins(0, 0, 0, 0)
         self.models_list_layout.setSpacing(10)
         layout.addWidget(self.models_list)
-        layout.addStretch(1)
         self.model_count = _label("0 installed", "countPill")
         self.model_count.hide()
         self.gpu_toggle = ToggleSwitch(theme=self.theme)
@@ -1177,7 +1185,7 @@ class SettingsPage(QWidget):
             "Tools",
             "Capabilities Hippo may use while answering — toggle on/off, changes apply immediately.",
         )
-        self.tool_count = _label("0 / 0 enabled", "countPill")
+        self.tool_count = _label("Loading…", "countPill")
         card, card_layout, _ = _make_card(
             "Capabilities", title_extra=self.tool_count, icon_name="wrench"
         )
@@ -1278,7 +1286,7 @@ class SettingsPage(QWidget):
         head_row = QHBoxLayout()
         head_row.setContentsMargins(0, 2, 0, 8)
         head_row.setSpacing(8)
-        self.skills_new_btn = self._skill_button("New skill", "sendBtn", "plus")
+        self.skills_new_btn = self._skill_button("New skill", "modalPrimary", "plus")
         self.skills_new_btn.clicked.connect(lambda: self._open_skill_editor(""))
         head_row.addWidget(self.skills_new_btn)
         self.skills_import_btn = self._skill_button("Import…", "reloadBtn", "external")
@@ -1335,7 +1343,9 @@ class SettingsPage(QWidget):
         self.skill_editor = QPlainTextEdit()
         self.skill_editor.setObjectName("pipeCode")
         self.skill_editor.setFixedHeight(300)
-        self.skill_editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.skill_editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.skill_editor.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.skill_editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._skill_highlighter = CodeHighlighter(
             self.skill_editor.document(), language="markdown", theme=self.theme
         )
@@ -1347,7 +1357,7 @@ class SettingsPage(QWidget):
         save_row = QHBoxLayout()
         save_row.setContentsMargins(0, 6, 0, 0)
         save_row.setSpacing(8)
-        self.skill_save_btn = self._skill_button("Save", "sendBtn", "check")
+        self.skill_save_btn = self._skill_button("Save", "modalPrimary", "check")
         self.skill_save_btn.clicked.connect(self._on_skill_save)
         save_row.addWidget(self.skill_save_btn)
         self.skill_cancel_btn = self._skill_button("Cancel", "cancelBtn", "close")
@@ -1664,7 +1674,7 @@ class SettingsPage(QWidget):
         self.memory_new_value.setPlaceholderText("what to remember")
         add_row.addWidget(self.memory_new_key)
         add_row.addWidget(self.memory_new_value, 1)
-        self.memory_add_btn = self._skill_button("Add fact", "sendBtn", "plus")
+        self.memory_add_btn = self._skill_button("Add fact", "modalPrimary", "plus")
         self.memory_add_btn.clicked.connect(self._on_memory_add)
         add_row.addWidget(self.memory_add_btn)
         facts_layout.addLayout(add_row)
@@ -1753,7 +1763,7 @@ class SettingsPage(QWidget):
                     self._memory_editing = ""
                     self._render_memory_facts()
 
-                save_btn = self._skill_button("Save", "sendBtn", "check")
+                save_btn = self._skill_button("Save", "modalPrimary", "check")
                 save_btn.clicked.connect(save)
                 cancel_btn = self._skill_button("Cancel", "cancelBtn", "close")
                 cancel_btn.clicked.connect(cancel)
@@ -1909,14 +1919,16 @@ class SettingsPage(QWidget):
         self._pane_header(
             layout,
             "System prompt",
-            "Edit workbench and voice prompts — saved in configs/hippo.yaml, comments kept.",
+            "Edit workbench prompt (saved in Hippo's local database) and voice prompt (saved in configs/hippo.yaml, comments kept).",
         )
 
         wb_card, wb_layout, _ = _make_card("Workbench prompt", icon_name="monitor")
         self.system_workbench_text = QPlainTextEdit()
-        self.system_workbench_text.setObjectName("pipeCode")
-        self.system_workbench_text.setFixedHeight(220)
-        self.system_workbench_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.system_workbench_text.setObjectName("promptEdit")
+        self.system_workbench_text.setFixedHeight(200)
+        self.system_workbench_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.system_workbench_text.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.system_workbench_text.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         wb_layout.addWidget(self.system_workbench_text)
         self.system_workbench_count = _label("", "hintLabel")
         self.system_workbench_count.setContentsMargins(2, 4, 0, 0)
@@ -1924,7 +1936,7 @@ class SettingsPage(QWidget):
         wb_actions = QHBoxLayout()
         wb_actions.setContentsMargins(0, 8, 0, 0)
         wb_actions.setSpacing(8)
-        self.system_workbench_save = self._skill_button("Save", "sendBtn")
+        self.system_workbench_save = self._skill_button("Save", "modalPrimary")
         self.system_workbench_save.clicked.connect(self._on_system_workbench_save)
         self.system_workbench_reset = self._skill_button("Reset to default", "reloadBtn")
         self.system_workbench_reset.clicked.connect(self._on_system_workbench_reset)
@@ -1938,9 +1950,11 @@ class SettingsPage(QWidget):
 
         voice_card, voice_layout, _ = _make_card("Voice prompt", icon_name="mic")
         self.system_voice_text = QPlainTextEdit()
-        self.system_voice_text.setObjectName("pipeCode")
-        self.system_voice_text.setFixedHeight(260)
-        self.system_voice_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.system_voice_text.setObjectName("promptEdit")
+        self.system_voice_text.setFixedHeight(240)
+        self.system_voice_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.system_voice_text.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.system_voice_text.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         voice_layout.addWidget(self.system_voice_text)
         self.system_voice_count = _label("", "hintLabel")
         self.system_voice_count.setContentsMargins(2, 4, 0, 0)
@@ -1949,7 +1963,7 @@ class SettingsPage(QWidget):
         voice_actions.setContentsMargins(0, 8, 0, 0)
         voice_actions.setSpacing(8)
         self.system_voice_save = self._skill_button(
-            "Save and restart voice server", "sendBtn"
+            "Save and restart voice server", "modalPrimary"
         )
         self.system_voice_save.clicked.connect(self._on_system_voice_save)
         self.system_voice_status = _label("", "srSub", wrap=True)
@@ -1970,11 +1984,15 @@ class SettingsPage(QWidget):
 
     def _update_system_counters(self) -> None:
         try:
-            self.system_workbench_count.setText(
-                self._counter_text(self.system_workbench_text.toPlainText())
+            wb_text = self.system_workbench_text.toPlainText()
+            voice_text = self.system_voice_text.toPlainText()
+            self.system_workbench_count.setText(self._counter_text(wb_text))
+            self.system_voice_count.setText(self._counter_text(voice_text))
+            self.system_workbench_save.setEnabled(
+                wb_text != getattr(self, "_wb_saved_text", wb_text)
             )
-            self.system_voice_count.setText(
-                self._counter_text(self.system_voice_text.toPlainText())
+            self.system_voice_save.setEnabled(
+                voice_text != getattr(self, "_voice_saved_text", voice_text)
             )
         except RuntimeError:
             pass
@@ -1996,6 +2014,8 @@ class SettingsPage(QWidget):
         self.system_voice_status.setText(
             f"From configs/{voice.get('config_file') or 'hippo.yaml'}"
         )
+        self._wb_saved_text = str(workbench.get("text") or "")
+        self._voice_saved_text = str(voice.get("text") or "")
         self._update_system_counters()
 
     def _on_system_workbench_save(self) -> None:
@@ -2649,11 +2669,14 @@ class SettingsPage(QWidget):
         if saved_theme in {"dark", "light"}:
             self.apply_theme(saved_theme)
         voice = bool(self.backend.get_gui_setting("voice_on", True))
+        filler_getter = getattr(self.backend, "filler_enabled", None)
+        filler = bool(filler_getter()) if callable(filler_getter) else True
         auto = bool(self.backend.get_gui_setting("auto_submit", True))
         stream = bool(self.backend.get_gui_setting("stream_replies", True))
         gpu = bool(self.backend.get_gui_setting("gpu", True))
         for toggle, value in (
             (self.voice_toggle, voice),
+            (self.filler_toggle, filler),
             (self.auto_toggle, auto),
             (self.stream_toggle, stream),
             (self.gpu_toggle, gpu),
@@ -2670,6 +2693,12 @@ class SettingsPage(QWidget):
     def _on_voice_toggle(self, checked: bool) -> None:
         self.backend.set_gui_setting("voice_on", bool(checked))
         self.voice_toggled.emit(bool(checked))
+
+    def _on_filler_toggle(self, checked: bool) -> None:
+        setter = getattr(self.backend, "set_filler_enabled", None)
+        if callable(setter):
+            setter(bool(checked))
+        self.filler_toggled.emit(bool(checked))
 
     def _on_auto_toggle(self, checked: bool) -> None:
         self.backend.set_gui_setting("auto_submit", bool(checked))
@@ -2965,9 +2994,7 @@ class SettingsPage(QWidget):
 
     @staticmethod
     def _cfg_caption(section: str, key: str) -> str:
-        if section in {"vad", "cue"}:
-            return FIELD_LABELS.get(key, key)
-        return key
+        return FIELD_LABELS.get(section, {}).get(key, key)
 
     def _build_cfg_field(self, section: str, field: dict[str, Any]) -> QWidget:
         key = field["k"]
@@ -3245,6 +3272,7 @@ class SettingsPage(QWidget):
         if error:
             self._show_tools_error(error)
             return
+        self.tool_count.setText("Loading…")
         self.tools_status.setText(
             "Starting configured MCP servers… this can take a few seconds the first time."
         )
@@ -3253,6 +3281,7 @@ class SettingsPage(QWidget):
     def _show_tools_error(self, error: str) -> None:
         self._tools_loading = False
         self._tools_poll.stop()
+        self.tool_count.setText("Unavailable")
         self.tools_reload_btn.setEnabled(True)
         self.tools_reload_btn.setText("Refresh catalogue")
         self.tools_status.setText(f"Could not start tools: {error}")

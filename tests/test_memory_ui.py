@@ -538,14 +538,22 @@ def test_sidebar_search_and_lifecycle() -> None:
     # Default scope: title and preview only, so the old message is not found.
     win.search_input.setText("umbrella")
     app.processEvents()
-    titles = [label.text() for label in win.session_inner.findChildren(QLabel)]
+    titles = [
+        t
+        for label in win.session_inner.findChildren(QLabel)
+        for t in (label.text(), getattr(label, "full_text", lambda: "")())
+    ]
     assert any("No chats match" in text for text in titles), titles
     assert not win.search_all_messages.isChecked()
 
     # All messages: the FTS5 search finds the chat and shows a snippet.
     win.search_all_messages.setChecked(True)
     app.processEvents()
-    labels = [label.text() for label in win.session_inner.findChildren(QLabel)]
+    labels = [
+        t
+        for label in win.session_inner.findChildren(QLabel)
+        for t in (label.text(), getattr(label, "full_text", lambda: "")())
+    ]
     assert any("Chat one" in text for text in labels), labels
     assert any("umbrella" in text for text in labels), labels
     assert not any("Other chat" in text for text in labels), labels
@@ -562,7 +570,11 @@ def test_sidebar_search_and_lifecycle() -> None:
     assert backend.messages(sid) == []
     assert engine.new_chats == 1
     assert backend.search_sessions("umbrella", all_messages=True) == []
-    labels = [label.text() for label in win.session_inner.findChildren(QLabel)]
+    labels = [
+        t
+        for label in win.session_inner.findChildren(QLabel)
+        for t in (label.text(), getattr(label, "full_text", lambda: "")())
+    ]
     assert any("No chats match" in text for text in labels), labels
 
     # Delete removes the chat from the sidebar and from search.
@@ -578,7 +590,11 @@ def test_sidebar_search_and_lifecycle() -> None:
         _restore_questions()
     app.processEvents()
     assert backend.search_sessions("giraffe", all_messages=True) == []
-    labels = [label.text() for label in win.session_inner.findChildren(QLabel)]
+    labels = [
+        t
+        for label in win.session_inner.findChildren(QLabel)
+        for t in (label.text(), getattr(label, "full_text", lambda: "")())
+    ]
     assert not any("Other chat" in text for text in labels), labels
     win.close()
     backend.store.close()
